@@ -189,6 +189,39 @@ static void SerialTask(void *arg)
     }
 }
 
+/* 向广播地址问一句 WHO=GW，网关会回 GWA=<ip>,8888。
+ * 换热点后网关 IP 会变，靠这一步免去改宏重烧。返回 0 表示学到了。 */
+static int ResolveGateway(int fd, struct sockaddr_in *gateway)
+{
+    struct sockaddr_in bcast = {0};
+    char request[] = "WHO=GW";
+    bcast.sin_family = AF_INET;
+    bcast.sin_port = htons(BOX_REPORT_PORT);
+    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    sendto(fd, request, sizeof(request) - 1, 0,
+           (struct sockaddr *)&bcast, sizeof(bcast));
+
+    fd_set readable;
+    struct timeval timeout = {2, 0};
+    FD_ZERO(&readable); FD_SET(fd, &readable);
+    if (select(fd + 1, &readable, NULL, NULL, &timeout) <= 0) {
+        printf("[DISC] 广播无回应，沿用配置地址 %s\r\n", BOX_GATEWAY_IP);
+        return -1;
+    }
+    char reply[32];
+    struct sockaddr_in from;
+    socklen_t size = sizeof(from);
+    int n = recvfrom(fd, reply, sizeof(reply) - 1, 0, (struct sockaddr *)&from, &size);
+    if (n <= 0) return -1;
+    reply[n] = 0;
+    gateway->sin_addr.s_addr = from.sin_addr.s_addr;
+    printf("[DISC] 找到网关 %s:%d\r\n", inet_ntoa(from.sin_addr), BOX_REPORT_PORT);
+    return 0;
+}
+
 static void NetworkTask(void *arg)
 {
     (void)arg;
@@ -212,6 +245,9 @@ static void NetworkTask(void *arg)
             closesocket(fd); osDelay(Ticks(1000)); continue;
         }
         printf("[CMD] listening on udp %d\r\n", BOX_COMMAND_PORT);
+        if (ResolveGateway(fd, &gateway) != 0) {
+            gateway.sin_addr.s_addr = inet_addr(BOX_GATEWAY_IP);
+        }
         uint32_t last = osKernelGetTickCount() - Ticks(BOX_REPORT_MS);
         while (BoxWifiReady()) {
             uint32_t now = osKernelGetTickCount();

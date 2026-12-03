@@ -3,8 +3,9 @@
 #define BOX_WIFI_SSID "reno12"
 /* WPA2 hotspot passphrase must be 8-63 bytes; match the phone's setting. */
 #define BOX_WIFI_PASSWORD "12345678"
-/* Receiver computer/controller IPv4 address, not the phone hotspot gateway. */
-#define BOX_GATEWAY_IP "10.222.234.111"
+/* 回退值：启动时先广播 WHO=GW 自动发现网关，找不到才用这里。
+ * 该地址每次连热点都可能变化，正常情况下不需要改。 */
+#define BOX_GATEWAY_IP "192.168.43.227"
 #define BOX_REPORT_PORT 8888
 #define BOX_COMMAND_PORT 8892
 #define BOX_REPORT_MS 1000
@@ -27,5 +28,5 @@
  * Setting a URL replaces the tag's existing NDEF user message on next boot. */
 /* An IP address alone is invalid: supply the complete URL shown above,
  * replacing its host with the computer's actual Wi-Fi IPv4 address. */
-#define BOX_INSPECTION_URL "http://10.222.234.111:8080/inspect?device=HDPAP00008-325JPC4X0I"
+#define BOX_INSPECTION_URL "http://192.168.43.234:8080/inspect?device=HDPAP00008-325JPC4X0I"
 #endif
