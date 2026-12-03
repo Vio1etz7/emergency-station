@@ -42,6 +42,11 @@
 
 #define GW_DATA_PORT    8888        /* 收子节点上报 */
 #define GW_CMD_PORT     8889        /* 收电脑 / 手机下发的命令 */
+#define SRV_IP          "192.168.43.234"   /* 回退值：启动时广播 WHO=SRV 自动发现，找不到才用它 */
+#define SRV_PORT        9000               /* 服务层 UDP 收报端口 */
+#define SRV_PERIOD_S    5                  /* 每 5 秒上报一次（FR-24 要求不超过 5 s） */
+#define STACK_SRV       8192
+#define PRIO_SRV        18
 /* ============================================================== */
 
 /* 阈值 */
@@ -315,6 +320,102 @@ static void ReportTask(void *arg)
         osMutexRelease(g_lock);
 
         osDelay(200);   /* 2 秒 */
+    }
+}
+
+/* ---------------- 任务 8：往服务层上报 JSON（旁路，通不了不影响本地联动） ---------------- */
+/* 服务端地址发现：向广播地址发一句 WHO=SRV，服务端回一条报文，
+ * 用回包的源地址当服务端地址（NAT 之后它就是电脑在局域网里的 IP）。
+ * 2 秒内没有回应就沿用 SRV_IP 宏。 */
+static void ResolveServer(int fd, struct sockaddr_in *dst)
+{
+    struct sockaddr_in bcast, from;
+    char req[] = "WHO=SRV";
+    char reply[32];
+    fd_set readable;
+    struct timeval tv;
+    socklen_t size;
+    int on = 1, n;
+
+    memset(&bcast, 0, sizeof(bcast));
+    bcast.sin_family      = AF_INET;
+    bcast.sin_port        = htons(SRV_PORT);
+    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    sendto(fd, req, sizeof(req) - 1, 0, (struct sockaddr *)&bcast, sizeof(bcast));
+
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    tv.tv_sec  = 2;
+    tv.tv_usec = 0;
+    if (select(fd + 1, &readable, NULL, NULL, &tv) <= 0) {
+        printf("[SRV] 未发现服务端，沿用 %s\r\n", SRV_IP);
+        return;
+    }
+    size = sizeof(from);
+    n = recvfrom(fd, reply, sizeof(reply) - 1, 0, (struct sockaddr *)&from, &size);
+    if (n <= 0) {
+        return;
+    }
+    dst->sin_addr.s_addr = from.sin_addr.s_addr;
+    printf("[SRV] 发现服务端 %s:%d\r\n", inet_ntoa(from.sin_addr), SRV_PORT);
+}
+
+static void SrvTask(void *arg)
+{
+    (void)arg;
+    struct sockaddr_in dst;
+    char js[224];
+    SensorMsg_t m;
+    int fd, i, online, n, sent = 0, resolved = 0;
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        printf("[SRV] socket 创建失败，服务层上报停用\r\n");
+        return;
+    }
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family      = AF_INET;
+    dst.sin_port        = htons(SRV_PORT);
+    dst.sin_addr.s_addr = inet_addr(SRV_IP);
+
+    while (1) {
+        if (!g_net_ok) {
+            osDelay(100);
+            continue;
+        }
+        if (!resolved) {
+            ResolveServer(fd, &dst);   /* 只做一次；换热点重启板子会重新发现 */
+            resolved = 1;
+        }
+        online = 0;
+        osMutexAcquire(g_lock, osWaitForever);
+        m = g_latest;
+        for (i = 0; i < MAX_NODES; i++) {
+            if (g_nodes[i].name[0] != 0 && g_nodes[i].online) {
+                online++;
+            }
+        }
+        osMutexRelease(g_lock);
+
+        /* 用整数上报（乘 10），避开 Hi3861 上 %f 的不确定性 */
+        n = snprintf(js, sizeof(js),
+            "{\"node\":\"GW\",\"up_s\":%u,\"temp_x10\":%d,\"humi_x10\":%d,"
+            "\"lux_x10\":%d,\"fan\":%d,\"led\":%d,\"ir\":%d,"
+            "\"box\":\"%s\",\"nodes\":%d}",
+            (unsigned)(osKernelGetTickCount() / 100),
+            (int)(m.temp * 10.0f), (int)(m.humi * 10.0f),
+            (m.lux < 0.0f ? -1 : (int)(m.lux * 10.0f)),
+            g_motor_on, g_light_on, g_ir_present,
+            g_box_alarm ? "alarm" : "ok", online);
+        if (n > 0) {
+            sendto(fd, js, n, 0, (struct sockaddr *)&dst, sizeof(dst));
+            /* 每 12 条（约 60 秒）打印一次，证明任务在跑、报文长什么样 */
+            if ((sent++ % 12) == 0) {
+                printf("[SRV] -> %s\r\n", js);
+            }
+        }
+        osDelay(SRV_PERIOD_S * 100);
     }
 }
 
@@ -783,6 +884,14 @@ static void YizhanNodeEntry(void)
     attr.stack_size = STACK_CMD;
     attr.priority   = PRIO_CMD;
     osThreadNew((osThreadFunc_t)CmdTask, NULL, &attr);
+
+    /* 第 8 个任务：服务层上报（旁路，出问题不拖累主链路） */
+    attr.name       = "SrvTask";
+    attr.stack_size = STACK_SRV;
+    attr.priority   = PRIO_SRV;
+    if (osThreadNew((osThreadFunc_t)SrvTask, NULL, &attr) == NULL) {
+        printf("[BOOT] SrvTask 创建失败，服务层上报不可用\r\n");
+    }
 }
 
 APP_FEATURE_INIT(YizhanNodeEntry);
