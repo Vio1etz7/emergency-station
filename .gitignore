@@ -20,3 +20,11 @@ Thumbs.db
 *.log
 *.tmp
 ~$*
+
+# 服务端运行产物（不入库）
+server/.venv/
+__pycache__/
+*.pyc
+server/station.db
+server/station.db-shm
+server/station.db-wal
