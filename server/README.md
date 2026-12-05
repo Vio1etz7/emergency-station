@@ -99,7 +99,46 @@ curl -X POST http://127.0.0.1:8000/api/admin/purge -H "X-Token: changeme"
 
 这样"本地直连"与"云端旁路"共用一套入库与展示，不会出现两份数据。
 
-## 六、当前状态
+## 六、MQTT 旁路（双链路）
+
+板子同时走两条路把同一份 JSON 送上来，互不影响：
+
+| 链路 | 路径 | 用途 | 板端开关 |
+|---|---|---|---|
+| UDP | 板子 → 后端 `:9000` | 兜底、现场直连、调试最快 | `SRV_LINK_UDP` |
+| MQTT | 板子 → broker `:1883` → 后端订阅 | 云端旁路（本地 Mosquitto 或华为云） | `SRV_LINK_MQTT` |
+
+两条都发时，数据库按 `(node, ts)` 去重只存一条；日志分别打 `[UDP] <-` 与 `[MQTT] <-` 标明来源。
+
+**跑起来**
+
+```bash
+# 1) 确认 broker 在听（Windows）
+netstat -ano | findstr :1883
+# 2) 启动后端，UDP 与 MQTT 同时起，不需要额外参数
+python3 app.py --host 0.0.0.0 --port 8000
+# 3) 看到这两行说明通了
+#    [MQTT] 已连接 192.168.43.234:1883，订阅 station/gw/state
+#    [MQTT] <- station/gw/state {"node":"GW",...}
+```
+
+**只想跑 UDP**
+
+```bash
+MQTT_DISABLE=1 python3 app.py --host 0.0.0.0 --port 8000
+```
+
+**broker 地址不对**（换热点、换电脑）
+
+```bash
+MQTT_BROKER=192.168.43.234 python3 app.py --host 0.0.0.0 --port 8000
+```
+
+环境变量：`MQTT_BROKER`（默认 192.168.43.234）、`MQTT_PORT`（1883）、`MQTT_TOPIC_STATE`（`station/gw/state`）、`MQTT_TOPIC_CMD`（`station/gw/cmd`）、`MQTT_DISABLE`（置 1 关闭）。
+
+**命令走哪条**：`/api/cmd` 先试 MQTT 发布，broker 未连接时自动回退到 UDP 网关端口 8889，响应里的 `detail` 会写明实际走了哪条。
+
+## 七、当前状态
 
 - [x] UDP 收报、去重入库、7 天保留策略
 - [x] 看板：环境卡片、10 分钟曲线、节点在线表、告警列表、五个控制按钮

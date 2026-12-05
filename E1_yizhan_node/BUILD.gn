@@ -7,6 +7,7 @@ static_library("yizhan_node") {
     ]
 
     cflags = [ "-Wno-unused-variable" ]
+    cflags += [ "-Wno-unused-but-set-variable" ]
 
     include_dirs = [
         "//utils/native/lite/include",
@@ -14,6 +15,12 @@ static_library("yizhan_node") {
         "//base/iot_hardware/interfaces/kits/wifiiot_lite",
         "//foundation/communication/interfaces/kits/wifi_lite/wifiservice",
         "//vendor/hisi/hi3861/hi3861/third_party/lwip_sack/include/",
+        "//third_party/cJSON",
+        "//third_party/paho_mqtt/MQTTPacket/src",
+        "//third_party/paho_mqtt/MQTTClient-C/src",
         "include"
     ]
+
+    # MQTT 客户端（OpenHarmony 顶层已编好，直接链）
+    deps = [ "//third_party/paho_mqtt:pahomqtt_static" ]
 }

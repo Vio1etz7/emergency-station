@@ -32,6 +32,7 @@
 
 #include "E53_IA1.h"
 #include "wifi_connect.h"
+#include "MQTTClient.h"          /* 位置同 D5 例程：必须在 lwip 之前、宏定义之后无关 */
 
 #include "lwip/sockets.h"
 #include "lwip/netifapi.h"
@@ -45,7 +46,17 @@
 #define SRV_IP          "192.168.43.234"   /* 回退值：启动时广播 WHO=SRV 自动发现，找不到才用它 */
 #define SRV_PORT        9000               /* 服务层 UDP 收报端口 */
 #define SRV_PERIOD_S    5                  /* 每 5 秒上报一次（FR-24 要求不超过 5 s） */
-#define STACK_SRV       8192
+
+/* 两条上传链路，各自独立开关：UDP 直连后端（兜底）、MQTT 经 broker（云端旁路） */
+#define SRV_LINK_UDP    1
+#define SRV_LINK_MQTT   1
+#define MQTT_BROKER     "192.168.43.234"   /* 本地 Mosquitto / 华为云时的域名另配 */
+#define MQTT_PORT       1883
+#define MQTT_CLIENT_ID  "gw-ia1"
+#define TOPIC_STATE     "station/gw/state"
+#define TOPIC_CMD       "station/gw/cmd"
+
+#define STACK_SRV       10240              /* MQTT 缓冲在静态区，栈加 2 KB 应付调用深度 */
 #define PRIO_SRV        18
 /* ============================================================== */
 
@@ -323,6 +334,145 @@ static void ReportTask(void *arg)
     }
 }
 
+/* ---------------- 命令处理（UDP 与 MQTT 共用同一套逻辑） ---------------- */
+static void ApplyCommand(const char *buf)
+{
+    if (strstr(buf, "BASE") != NULL) {
+        /* 换了场地 / 重启过物资板之后，用 BASE 清掉旧基准点 */
+        g_box_base_set = 0;
+        g_box_alarm = 0;
+        g_box_fix_lost_since = 0;
+        g_box_last_dist = 0.0;
+        printf("[CMD] 基准点已清除，等下一个有效定位重新记录\r\n");
+    } else if (strstr(buf, "LED=1") != NULL) {
+        Light_StatusSet(ON);
+        g_light_on = 1;
+    } else if (strstr(buf, "LED=0") != NULL) {
+        Light_StatusSet(OFF);
+        g_light_on = 0;
+    } else if (strstr(buf, "FAN=1") != NULL) {
+        Motor_StatusSet(ON);
+        g_motor_on = 1;
+    } else if (strstr(buf, "FAN=0") != NULL) {
+        Motor_StatusSet(OFF);
+        g_motor_on = 0;
+    } else {
+        printf("[CMD] 不认识的命令: %s\r\n", buf);
+        return;
+    }
+
+    g_manual_until = osKernelGetTickCount() + MANUAL_HOLD;
+    printf("[CMD] 手动模式 %d 秒\r\n", MANUAL_HOLD / 100);
+}
+
+#if SRV_LINK_MQTT
+/* ---------------- MQTT 旁路：同一份 JSON 再发一份到 broker ---------------- */
+static unsigned char g_mqtt_sendbuf[768];
+static unsigned char g_mqtt_readbuf[512];
+static Network       g_mqtt_net;
+static MQTTClient    g_mqtt;
+static int           g_mqtt_ready = 0;
+static uint32_t      g_mqtt_next_try = 0;
+
+static void MqttCmdArrived(MessageData *md)
+{
+    char cmd[96];
+    int len;
+
+    if (md == NULL || md->message == NULL) {
+        return;
+    }
+    len = (int)md->message->payloadlen;
+    if (len <= 0) {
+        return;
+    }
+    if (len > (int)sizeof(cmd) - 1) {
+        len = (int)sizeof(cmd) - 1;
+    }
+    memcpy(cmd, md->message->payload, len);
+    cmd[len] = 0;
+    printf("[MQTT] <- %s\r\n", cmd);
+    ApplyCommand(cmd);
+}
+
+static void MqttTeardown(void)
+{
+    if (g_mqtt_ready) {
+        MQTTDisconnect(&g_mqtt);
+        NetworkDisconnect(&g_mqtt_net);
+    }
+    g_mqtt_ready = 0;
+}
+
+/* 需要时才连；失败后 5 秒再试，绝不阻塞 UDP 那条路 */
+static int MqttEnsureConnected(void)
+{
+    MQTTPacket_connectData data = MQTTPacket_connectData_initializer;
+    MQTTString client_id = MQTTString_initializer;
+    uint32_t now;
+
+    if (g_mqtt_ready) {
+        return 1;
+    }
+    now = osKernelGetTickCount();
+    if (g_mqtt_next_try != 0 && now < g_mqtt_next_try) {
+        return 0;
+    }
+
+    NetworkInit(&g_mqtt_net);
+    if (NetworkConnect(&g_mqtt_net, MQTT_BROKER, MQTT_PORT) != 0) {
+        printf("[MQTT] 连不上 %s:%d，5 秒后重试\r\n", MQTT_BROKER, MQTT_PORT);
+        g_mqtt_next_try = now + 500;
+        return 0;
+    }
+    MQTTClientInit(&g_mqtt, &g_mqtt_net, 3000,
+                   g_mqtt_sendbuf, sizeof(g_mqtt_sendbuf),
+                   g_mqtt_readbuf, sizeof(g_mqtt_readbuf));
+
+    client_id.cstring = MQTT_CLIENT_ID;
+    data.clientID          = client_id;
+    data.MQTTVersion       = 3;
+    data.keepAliveInterval = 60;
+    data.cleansession      = 1;
+    if (MQTTConnect(&g_mqtt, &data) != 0) {
+        printf("[MQTT] 连接失败，5 秒后重试\r\n");
+        NetworkDisconnect(&g_mqtt_net);
+        g_mqtt_next_try = now + 500;
+        return 0;
+    }
+    if (MQTTSubscribe(&g_mqtt, TOPIC_CMD, QOS0, MqttCmdArrived) != 0) {
+        printf("[MQTT] 订阅 %s 失败\r\n", TOPIC_CMD);
+        MQTTDisconnect(&g_mqtt);
+        NetworkDisconnect(&g_mqtt_net);
+        g_mqtt_next_try = now + 500;
+        return 0;
+    }
+    g_mqtt_ready   = 1;
+    g_mqtt_next_try = 0;
+    printf("[MQTT] 已连接 %s:%d，发布 %s，订阅 %s\r\n",
+           MQTT_BROKER, MQTT_PORT, TOPIC_STATE, TOPIC_CMD);
+    return 1;
+}
+
+static void MqttPublishState(const char *js, int len)
+{
+    MQTTMessage msg;
+
+    if (len <= 0 || !MqttEnsureConnected()) {
+        return;
+    }
+    msg.qos        = QOS0;
+    msg.retained   = 0;
+    msg.dup        = 0;
+    msg.payload    = (void *)js;
+    msg.payloadlen = len;
+    if (MQTTPublish(&g_mqtt, TOPIC_STATE, &msg) != 0) {
+        printf("[MQTT] 发布失败，标记断线\r\n");
+        MqttTeardown();
+    }
+}
+#endif /* SRV_LINK_MQTT */
+
 /* ---------------- 任务 8：往服务层上报 JSON（旁路，通不了不影响本地联动） ---------------- */
 /* 服务端地址发现：向广播地址发一句 WHO=SRV，服务端回一条报文，
  * 用回包的源地址当服务端地址（NAT 之后它就是电脑在局域网里的 IP）。
@@ -409,13 +559,35 @@ static void SrvTask(void *arg)
             g_motor_on, g_light_on, g_ir_present,
             g_box_alarm ? "alarm" : "ok", online);
         if (n > 0) {
+#if SRV_LINK_UDP
             sendto(fd, js, n, 0, (struct sockaddr *)&dst, sizeof(dst));
+#endif
+#if SRV_LINK_MQTT
+            MqttPublishState(js, n);
+#endif
             /* 每 12 条（约 60 秒）打印一次，证明任务在跑、报文长什么样 */
             if ((sent++ % 12) == 0) {
                 printf("[SRV] -> %s\r\n", js);
             }
         }
+
+#if SRV_LINK_MQTT
+        /* 5 秒的间隔里每 0.5 秒收一次命令，让网页控制不用等一整个周期 */
+        for (i = 0; i < SRV_PERIOD_S * 2; i++) {
+            if (g_mqtt_ready) {
+                if (MQTTYield(&g_mqtt, 50) != 0) {
+                    printf("[MQTT] 收到断线，下一轮重连\r\n");
+                    MqttTeardown();
+                    g_mqtt_next_try = osKernelGetTickCount() + 500;
+                    break;
+                }
+            } else {
+                osDelay(50);
+            }
+        }
+#else
         osDelay(SRV_PERIOD_S * 100);
+#endif
     }
 }
 
@@ -799,32 +971,7 @@ static void CmdTask(void *arg)
         printf("[CMD] %s:%d => %s\r\n",
                inet_ntoa(from.sin_addr), ntohs(from.sin_port), buf);
 
-        if (strstr(buf, "BASE") != NULL) {
-            /* 换了场地 / 重启过物资板之后，用 BASE 清掉旧基准点 */
-            g_box_base_set = 0;
-            g_box_alarm = 0;
-            g_box_fix_lost_since = 0;
-            g_box_last_dist = 0.0;
-            printf("[CMD] 基准点已清除，等下一个有效定位重新记录\r\n");
-        } else if (strstr(buf, "LED=1") != NULL) {
-            Light_StatusSet(ON);
-            g_light_on = 1;
-        } else if (strstr(buf, "LED=0") != NULL) {
-            Light_StatusSet(OFF);
-            g_light_on = 0;
-        } else if (strstr(buf, "FAN=1") != NULL) {
-            Motor_StatusSet(ON);
-            g_motor_on = 1;
-        } else if (strstr(buf, "FAN=0") != NULL) {
-            Motor_StatusSet(OFF);
-            g_motor_on = 0;
-        } else {
-            printf("[CMD] 不认识的命令: %s\r\n", buf);
-            continue;
-        }
-
-        g_manual_until = osKernelGetTickCount() + MANUAL_HOLD;
-        printf("[CMD] 手动模式 %d 秒\r\n", MANUAL_HOLD / 100);
+        ApplyCommand(buf);
     }
 }
 

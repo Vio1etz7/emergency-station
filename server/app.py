@@ -39,6 +39,8 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+
+import mqtt_bridge
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -272,6 +274,7 @@ async def lifespan(app: FastAPI):
     hub.loop = asyncio.get_running_loop()
     t = threading.Thread(target=udp_listener, args=(STATE["udp_port"],), daemon=True)
     t.start()
+    mqtt_bridge.start(store_sample, hub)
     print(f"[BOOT] UDP 收报 :{STATE['udp_port']}  网关 {STATE['gateway']}:{STATE['gw_port']}")
     print(f"[BOOT] 看板地址请以 uvicorn 启动行里的端口为准，例如 http://127.0.0.1:8000/")
     yield
@@ -291,7 +294,8 @@ def index() -> HTMLResponse:
 def healthz() -> Dict[str, Any]:
     with _lock:
         n = db().execute("SELECT COUNT(*) FROM samples").fetchone()[0]
-    return {"ok": True, "samples": n, "gateway": STATE["gateway"], "clients": len(hub.clients)}
+    return {"ok": True, "samples": n, "gateway": STATE["gateway"],
+            "clients": len(hub.clients), "mqtt": mqtt_bridge.status()}
 
 
 @app.get("/api/latest")
@@ -337,7 +341,11 @@ async def api_cmd(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="命令为空或过长")
     if not STATE["gateway"]:
         raise HTTPException(status_code=409, detail="尚未收到网关上报，不知道往哪发命令")
-    ok, detail = send_command(cmd, STATE["gateway"], STATE["gw_port"])
+    # 先走 MQTT（云端旁路），broker 没连上再回退 UDP（直连兜底）
+    if mqtt_bridge.publish_cmd(cmd):
+        ok, detail = True, "已发往 MQTT station/gw/cmd"
+    else:
+        ok, detail = send_command(cmd, STATE["gateway"], STATE["gw_port"])
     with _lock:
         c = db()
         c.execute("INSERT INTO commands(ts,cmd,ok,detail) VALUES(?,?,?,?)",
