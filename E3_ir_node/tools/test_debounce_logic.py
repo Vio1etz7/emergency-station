@@ -123,6 +123,51 @@ def _():
     return "events=%s" % events
 
 
+@case("连续挥手 10 次（1 秒高 / 2 秒低）：正好 10 组 P=1/P=0")
+def _():
+    levels = []
+    for _ in range(10):
+        levels += [1] * 100 + [0] * 200      # 1s 有人、2s 无人（10ms 一拍）
+    events = run(levels)
+    assert len(events) == 20, events
+    assert [p for _, p in events] == [1, 0] * 10, events
+    return "events=%d 组，序列 1/0 交替无误" % (len(events) // 2)
+
+
+@case("快速进出 3 次（0.5 秒高 / 1 秒低）：3 组事件不丢")
+def _():
+    levels = []
+    for _ in range(3):
+        levels += [1] * 50 + [0] * 100
+    events = run(levels)
+    assert [p for _, p in events] == [1, 0] * 3, events
+    return "events=%s" % events
+
+
+@case("长时间无人 10 分钟：一个事件都不报")
+def _():
+    events = run([0] * 60000)               # 60000 拍 = 10 分钟
+    assert events == [], events
+    return "events=[]（60000 拍无事件）"
+
+
+@case("有人期间 10ms 抖动：不产生 P=0、不闪灯")
+def _():
+    # 开头由无人转有人（t=2 确认），t=5 插一拍低电平，t=6 又回到高
+    levels = [1] * 5 + [0] + [1] * 10
+    events = run(levels)
+    assert events == [(2, 1)], events
+    return "events=%s（低电平只 1 拍，被滤掉）" % events
+
+
+@case("上电瞬间毛刺：按首采样定初始状态，不误报 P=1")
+def _():
+    # 上电第一拍是高（可能是干扰），随后一直是低：初始就按高处理，不额外报 P=1
+    events = run([1, 0, 0, 0], init_level=1)
+    assert events == [(3, 0)], events
+    return "events=%s（无重复 P=1）" % events
+
+
 def main():
     failed = 0
     for name, fn in CASES:
