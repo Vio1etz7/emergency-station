@@ -62,6 +62,30 @@ static int g_ssidCount = 0;
 static WifiEvent g_wifiEventHandler = {0};
 static WifiErrorCode g_error = WIFI_SUCCESS;
 static int g_wifiReady = 0;
+static int g_missCount = 0;
+
+/* 连续 3 次没扫到目标热点：把射频关掉，让下一次 WifiConnect 重新初始化。
+ *
+ * 2026-12-06 实测缺陷 D-03：长时间反复 Scan() 之后，SDK 会一直返回缓存的旧列表
+ * （热点明明开着、电脑能看到 97% 信号，板子连续十几轮返回同一组 AP、RSSI 不变），
+ * 只有复位才恢复。这里在软件层做一次"关射频→重新使能"，免去人工复位。 */
+static void WifiRecoverRadio(void)
+{
+    g_missCount++;
+    printf("[WIFI] 未扫到热点（第 %d 次）\r\n", g_missCount);
+
+    if (g_missCount < 3) {
+        return;
+    }
+
+    g_missCount = 0;
+    printf("[WIFI] 连续 3 次未扫到，重启射频\r\n");
+    if (DisableWifi() != WIFI_SUCCESS) {
+        printf("[WIFI] DisableWifi failed\r\n");
+    }
+    osDelay(100);       /* 等 1 秒让射频停下来 */
+    g_wifiReady = 0;    /* 下次 WifiConnect 重新注册事件 + EnableWifi */
+}
 
 /* Wi-Fi 只初始化一次：注册事件 + 使能。
  *
@@ -129,6 +153,7 @@ int WifiConnect(const char *ssid, const char *psk)
     }
     if (g_staScanSuccess != 1) {
         printf("[WIFI] scan failed, retry later\r\n");
+        WifiRecoverRadio();
         free(info);
         return -2;
     }
@@ -155,6 +180,7 @@ int WifiConnect(const char *ssid, const char *psk)
     }
     if (found < 0) {
         printf("[WIFI] ssid \"%s\" not found, retry later\r\n", ssid);
+        WifiRecoverRadio();
         free(info);
         return -3;
     }
@@ -177,6 +203,7 @@ int WifiConnect(const char *ssid, const char *psk)
         return -4;
     }
     printf("WiFi connect succeed!\r\n");
+    g_missCount = 0;        /* 连上了，未扫到的计数清零 */
 
     netif = netifapi_netif_find(SELECT_WLAN_PORT);
     if (netif == NULL) {
