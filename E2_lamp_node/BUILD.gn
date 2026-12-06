@@ -1,0 +1,19 @@
+# 应急物资站 · 路灯执行节点（E53_SC1）
+static_library("lamp_node") {
+    sources = [
+        "lamp_node.c",
+        "src/E53_SC1.c",
+        "src/wifi_connect.c",
+    ]
+
+    cflags = [ "-Wno-unused-variable" ]
+
+    include_dirs = [
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/components/cmsis/2.0",
+        "//base/iot_hardware/interfaces/kits/wifiiot_lite",
+        "//foundation/communication/interfaces/kits/wifi_lite/wifiservice",
+        "//vendor/hisi/hi3861/hi3861/third_party/lwip_sack/include/",
+        "include"
+    ]
+}
