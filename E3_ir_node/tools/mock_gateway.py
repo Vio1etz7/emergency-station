@@ -64,6 +64,18 @@ def input_loop(sock, node, port):
         print("[GW] -> %s:%d  %s" % (node, port, cmd), flush=True)
 
 
+def local_ip_towards(addr):
+    """取"本机到对端"那张网卡的 IP（UDP connect 不发包，只让协议栈选路）"""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(addr)
+        return probe.getsockname()[0]
+    except OSError:
+        return "0.0.0.0"
+    finally:
+        probe.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="应急物资站 · 假网关（收节点 UDP 上报）")
     ap.add_argument("--bind", default="0.0.0.0", help="监听地址，默认 0.0.0.0")
@@ -101,6 +113,17 @@ def main():
             data, addr = sock.recvfrom(2048)
             text = data.decode("utf-8", "replace").strip()
             ts = time.strftime("%H:%M:%S")
+
+            # 板子上电会广播 WHO=GW 找网关（docs/组网发现协议.md）。
+            # 假网关也按真网关的格式回一条 GWA=本机IP,端口，板子就不用改代码指到电脑上。
+            if text.startswith("WHO=GW"):
+                ip = local_ip_towards(addr)
+                reply = "GWA=%s,%d" % (ip, sock.getsockname()[1])
+                sock.sendto(reply.encode("utf-8"), addr)
+                print("[%s] %s:%d  %s    <= 发现请求，已回复 %s"
+                      % (ts, addr[0], addr[1], text, reply), flush=True)
+                continue
+
             tip = fmt_report(text)
             print("[%s] %s:%d  %s    %s" % (ts, addr[0], addr[1], text, tip), flush=True)
             src = text.split(",", 1)[0]
