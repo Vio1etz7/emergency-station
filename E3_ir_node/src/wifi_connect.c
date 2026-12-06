@@ -61,6 +61,38 @@ static int g_connectSuccess = 0;
 static int g_ssidCount = 0;
 static WifiEvent g_wifiEventHandler = {0};
 static WifiErrorCode g_error = WIFI_SUCCESS;
+static int g_wifiReady = 0;
+
+/* Wi-Fi 只初始化一次：注册事件 + 使能。
+ *
+ * 2026-12-06 上板实测的缺陷（D-02）：原代码每次重试都调 EnableWifi()，
+ * 而 Wi-Fi 已经开着时它返回失败，函数直接 return，于是之后再也不会扫描——
+ * 热点晚于板子上电出现的话，板子必须复位才能恢复。
+ * 现在把初始化做成幂等的：只在第一次做，重试只重做“扫描 + 连接”。 */
+static int WifiEnsureReady(void)
+{
+    if (g_wifiReady) {
+        return 0;
+    }
+
+    WiFiInit();
+
+    if (EnableWifi() != WIFI_SUCCESS) {
+        if (IsWifiActive() == 0) {
+            printf("EnableWifi failed, error = %d\r\n", g_error);
+            return -1;
+        }
+        printf("[WIFI] EnableWifi 返回失败但已激活，继续\r\n");
+    }
+
+    if (IsWifiActive() == 0) {
+        printf("Wifi station is not actived.\r\n");
+        return -1;
+    }
+
+    g_wifiReady = 1;
+    return 0;
+}
 
 int WifiConnect(const char *ssid, const char *psk)
 {
@@ -78,15 +110,7 @@ int WifiConnect(const char *ssid, const char *psk)
     }
 
     printf("<--System Init-->\r\n");
-    WiFiInit();
-
-    if (EnableWifi() != WIFI_SUCCESS) {
-        printf("EnableWifi failed, error = %d\r\n", g_error);
-        return -1;
-    }
-
-    if (IsWifiActive() == 0) {
-        printf("Wifi station is not actived.\r\n");
+    if (WifiEnsureReady() != 0) {
         return -1;
     }
 

@@ -95,6 +95,7 @@ static osMutexId_t        g_lock  = NULL;
 static IrState_t g_state = {0};
 static int g_fd = -1;       /* UDP socket，NetTask 建好后交给 CmdTask 收命令 */
 static uint32_t g_gw_ip = 0;    /* 网关地址（网络字节序）：组网发现成功就用发现的，否则用宏 */
+static int g_send_fail = 0;     /* 连续发送失败次数，用来判断链路是否真的断了 */
 
 /* ms 换算成 tick，至少 1 个 tick */
 static uint32_t MsToTicks(uint32_t ms)
@@ -293,8 +294,40 @@ static void SendState(int fd, const struct sockaddr_in *addr, uint8_t p, uint8_t
 
     if (sendto(fd, buf, (size_t)n, 0,
                (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
-        printf("[NET] sendto failed\r\n");
+        g_send_fail++;
+
+        /* 第一次失败打一行就够，避免断网时每秒刷屏 */
+        if (g_send_fail == 1) {
+            printf("[NET] sendto failed\r\n");
+        }
+
+        /* 连续 3 次都发不出去，才认为链路真的断了（2026-12-06 实测缺陷 D-01：
+         * 原来 net_up 只置 1 不复位，断网时状态行一直显示 NET=UP） */
+        if (g_send_fail == 3) {
+            int was_up;
+            osMutexAcquire(g_lock, osWaitForever);
+            was_up = g_state.net_up;
+            g_state.net_up = 0;
+            osMutexRelease(g_lock);
+            if (was_up) {
+                printf("[NET] 连续 3 次发送失败，标记 NET=DOWN\r\n");
+            }
+        }
         return;
+    }
+
+    if (g_send_fail > 0) {
+        int was_down;
+        g_send_fail = 0;
+
+        osMutexAcquire(g_lock, osWaitForever);
+        was_down = (g_state.net_up == 0);
+        g_state.net_up = 1;
+        osMutexRelease(g_lock);
+
+        if (was_down) {
+            printf("[NET] 链路恢复，NET=UP\r\n");
+        }
     }
 
     osMutexAcquire(g_lock, osWaitForever);
