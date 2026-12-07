@@ -28,3 +28,7 @@ __pycache__/
 server/station.db
 server/station.db-shm
 server/station.db-wal
+
+# 巡检服务运行库（含他人信息，不入库）
+*.sqlite3
+*.sqlite3-journal

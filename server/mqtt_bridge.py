@@ -64,7 +64,12 @@ def _on_message(client, userdata, msg):  # noqa: ANN001
     store = _hooks.get("store")
     if store is None:
         return
-    if store(sample):
+    try:
+        stored = store(sample)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[MQTT] 入库异常：{exc}")
+        return
+    if stored:
         hub = _hooks.get("hub")
         if hub is not None:
             hub.broadcast_threadsafe({"type": "sample", "data": sample})

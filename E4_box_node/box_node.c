@@ -40,10 +40,17 @@ static void GpsTask(void *arg)
     }
 }
 typedef struct {
-    BoxPosition anchor;
+    BoxPosition anchor;        /* 已确认的参考点 */
+    BoxPosition cand;          /* 候选点（还没稳定） */
     uint32_t sample_tick;
+    uint32_t anchor_tick;      /* 参考点确认时刻 */
     int anchored, sampled;
+    int cand_cnt;
 } MoveReference;
+
+#define MOVE_ANCHOR_FRAMES 5
+#define MOVE_ANCHOR_TOL_M  5.0
+#define MOVE_ANCHOR_GRACE  3000  /* 锚定后 30 秒不报位移（3000 tick = 30 s） */
 
 static int MovementSample(MoveReference *reference, const BoxPosition *position,
                           uint32_t tick, double *distance)
@@ -54,12 +61,29 @@ static int MovementSample(MoveReference *reference, const BoxPosition *position,
     reference->sample_tick=tick;
     reference->sampled=1;
     if (!reference->anchored) {
-        reference->anchor=*position;
-        reference->anchored=1;
+        /* 单帧不当参考点：连续 5 帧、跨度 ≤5 米才认 */
+        if (reference->cand_cnt == 0) {
+            reference->cand=*position;
+            reference->cand_cnt=1;
+        } else if (BoxDistanceMeters(&reference->cand,position) <= MOVE_ANCHOR_TOL_M) {
+            if (++reference->cand_cnt >= MOVE_ANCHOR_FRAMES) {
+                reference->anchor=reference->cand;
+                reference->anchored=1;
+                reference->anchor_tick=tick;
+                reference->cand_cnt=0;
+            }
+        } else {
+            reference->cand=*position;
+            reference->cand_cnt=1;
+        }
         return 0;
     }
     /* Keep the anchor fixed until an alarm finishes. Slow movement still
      * accumulates displacement; invalid GPS data never replaces the anchor. */
+    if ((uint32_t)(tick-reference->anchor_tick) <= MOVE_ANCHOR_GRACE) {
+        *distance = 0.0;
+        return 0;
+    }
     *distance=BoxDistanceMeters(&reference->anchor,position);
     return *distance > BOX_MOVE_THRESHOLD_METERS;
 }
@@ -201,25 +225,31 @@ static int ResolveGateway(int fd, struct sockaddr_in *gateway)
 
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
-    sendto(fd, request, sizeof(request) - 1, 0,
-           (struct sockaddr *)&bcast, sizeof(bcast));
 
-    fd_set readable;
-    struct timeval timeout = {2, 0};
-    FD_ZERO(&readable); FD_SET(fd, &readable);
-    if (select(fd + 1, &readable, NULL, NULL, &timeout) <= 0) {
-        printf("[DISC] 广播无回应，沿用配置地址 %s\r\n", BOX_GATEWAY_IP);
-        return -1;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        sendto(fd, request, sizeof(request) - 1, 0,
+               (struct sockaddr *)&bcast, sizeof(bcast));
+
+        fd_set readable;
+        struct timeval timeout = {2, 0};
+        FD_ZERO(&readable); FD_SET(fd, &readable);
+        if (select(fd + 1, &readable, NULL, NULL, &timeout) <= 0) {
+            continue;
+        }
+        char reply[32];
+        struct sockaddr_in from;
+        socklen_t size = sizeof(from);
+        int n = recvfrom(fd, reply, sizeof(reply) - 1, 0, (struct sockaddr *)&from, &size);
+        if (n <= 0) continue;
+        reply[n] = 0;
+        if (strncmp(reply, "GWA=", 4) == 0) {
+            gateway->sin_addr.s_addr = from.sin_addr.s_addr;
+            printf("[DISC] 找到网关 %s:%d\r\n", inet_ntoa(from.sin_addr), BOX_REPORT_PORT);
+            return 0;
+        }
     }
-    char reply[32];
-    struct sockaddr_in from;
-    socklen_t size = sizeof(from);
-    int n = recvfrom(fd, reply, sizeof(reply) - 1, 0, (struct sockaddr *)&from, &size);
-    if (n <= 0) return -1;
-    reply[n] = 0;
-    gateway->sin_addr.s_addr = from.sin_addr.s_addr;
-    printf("[DISC] 找到网关 %s:%d\r\n", inet_ntoa(from.sin_addr), BOX_REPORT_PORT);
-    return 0;
+    printf("[DISC] 广播无回应，沿用配置地址 %s\r\n", BOX_GATEWAY_IP);
+    return -1;
 }
 
 static void NetworkTask(void *arg)
@@ -297,7 +327,7 @@ static void BoxEntry(void)
     g_lock = osMutexNew(NULL);
     if (!g_lock) return;
     attr.name = "BoxBuzzer";
-    attr.stack_size = 2048;
+    attr.stack_size = 4096;
     attr.priority = osPriorityAboveNormal;
     if (!osThreadNew(BuzzerTask,NULL,&attr)) {
         printf("[BOOT] buzzer task failed\r\n"); return;
@@ -307,7 +337,7 @@ static void BoxEntry(void)
     attr.priority = osPriorityNormal;
     if (!osThreadNew(GpsTask,NULL,&attr)) printf("[BOOT] GPS task failed\r\n");
     attr.name = "BoxSerial";
-    attr.stack_size = 2048;
+    attr.stack_size = 4096;
     if (!osThreadNew(SerialTask,NULL,&attr)) printf("[BOOT] serial report task failed\r\n");
     attr.name = "BoxNfc";
     attr.stack_size = 4096;

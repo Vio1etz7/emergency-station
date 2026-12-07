@@ -45,9 +45,9 @@
  *       还没接主控、先在电脑上用 tools/mock_gateway.py 联调时填电脑的 IP
  *   （连不上会自动广播 WHO=GW 找网关，所以这里填错也能自己纠正）
  * ======================================================= */
-#define WIFI_SSID       "ZTE_93F8F4"
-#define WIFI_PASSWORD   "5D554327H3"
-#define GATEWAY_IP      "192.168.0.74"  /* 仅首次尝试值：连不上会广播 WHO=GW 自动发现 */
+#define WIFI_SSID       "Vio1etz"
+#define WIFI_PASSWORD   "12345678"
+#define GATEWAY_IP      "192.168.43.227"  /* 仅首次尝试值：连不上会广播 WHO=GW 自动发现 */
 #define GATEWAY_PORT    8888            /* 主控收数据的端口，四块板统一 */
 #define LOCAL_PORT      8890            /* 本机收命令的端口，路灯板固定 8890 */
 
@@ -84,10 +84,11 @@ typedef struct {
 
 static osMutexId_t g_lock = NULL;
 
-static LampState_t g_state = { 0, 1, 1, 0, 0, 0 };  /* 上电：灯亮、AUTO、未联网 */
+static LampState_t g_state = { 0, 0, 0, 0, 0, 0 };  /* 上电：默认灭灯听主控规则，断网超时后转 AUTO 自治 */
 static int g_fd = -1;
 static uint32_t g_gw_ip = 0;        /* 网关地址（网络字节序） */
 static volatile uint32_t g_last_cmd_tick = 0;   /* 最近一次收到命令的 tick */
+static int g_send_fail = 0;             /* 连续发送失败次数，用于判定链路断了 */
 
 /* ms 换算成 tick，至少 1 个 tick */
 static uint32_t MsToTicks(uint32_t ms)
@@ -200,10 +201,19 @@ static void SendState(int fd, const struct sockaddr_in *addr, uint8_t hb)
     if (sendto(fd, buf, (size_t)n, 0,
                (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
         printf("[NET] sendto failed\r\n");
+        osMutexAcquire(g_lock, osWaitForever);
+        g_send_fail++;
+        if ((g_send_fail >= 3) && (g_state.net_up == 1)) {
+            g_state.net_up = 0;
+            printf("[NET] 连续 %d 次发送失败 -> NET=DOWN，转本地自治\r\n", g_send_fail);
+        }
+        osMutexRelease(g_lock);
         return;
     }
 
     osMutexAcquire(g_lock, osWaitForever);
+    g_send_fail   = 0;
+    g_state.net_up = 1;         /* 发得出去就说明链路是通的 */
     g_state.report_cnt++;
     osMutexRelease(g_lock);
 
@@ -222,9 +232,9 @@ static void CollectTask(void *arg)
 
     E53_SC1_Init();     /* 里面已经 GpioInit()，并配好 I2C0（BH1750）/ LED 脚 */
 
-    /* fail-safe：上电先把灯点亮，第一次读到有效光照后再交给 AUTO 逻辑 */
-    SetLed(1);
-    printf("[LAMP] init done, AUTO mode, fail-safe LED=1, tick=%dms\r\n", LAMP_TICK_MS);
+    /* 上电默认灭灯，等待主控按"有人且暗"规则下发开灯；断网超时后切回 AUTO 自治 */
+    SetLed(0);
+    printf("[LAMP] init done, MANUAL mode (wait GW), LED=0, tick=%dms\r\n", LAMP_TICK_MS);
 
     while (1) {
         int lux = (int)E53_SC1_Read_Data();
@@ -336,15 +346,26 @@ static void ReportTask(void *arg)
             last_report = now;
         }
 
-        /* 断网自治：60 秒没收到主控命令，收回控制权，按光照自己干活 */
-        if ((uint32_t)(now - g_last_cmd_tick) >= cmd_to_ticks) {
+        /* 断网自治：只有“连不上主控”时才收回控制权。
+         * 原实现是“60 秒没命令就回 AUTO”——主控在线时也生效，
+         * 结果是关灯 60 秒后，灯又按“天暗”自己亮起来，
+         * 与项目语义（有人且暗才亮、人走 30 秒灭）冲突。
+         * 改为：链路正常就听主控；链路断了才按光照自己干活。 */
+        {
+            uint8_t cur_net_up;
             osMutexAcquire(g_lock, osWaitForever);
-            if (g_state.auto_mode == 0) {
-                g_state.auto_mode = 1;
-                printf("[LOCAL] 主控 60 秒无命令 -> 切回 AUTO 自治\r\n");
-            }
+            cur_net_up = g_state.net_up;
             osMutexRelease(g_lock);
-            g_last_cmd_tick = now;      /* 只提示一次，不要每轮刷 */
+
+            if ((cur_net_up == 0) && ((uint32_t)(now - g_last_cmd_tick) >= cmd_to_ticks)) {
+                osMutexAcquire(g_lock, osWaitForever);
+                if (g_state.auto_mode == 0) {
+                    g_state.auto_mode = 1;
+                    printf("[LOCAL] 与主控失联 60 秒 -> 切回 AUTO 自治\r\n");
+                }
+                osMutexRelease(g_lock);
+                g_last_cmd_tick = now;      /* 只提示一次，不要每轮刷 */
+            }
         }
 
         osDelay(MsToTicks(200));

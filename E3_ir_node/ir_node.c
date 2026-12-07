@@ -188,8 +188,11 @@ static void DetectTask(void *arg)
             }
         }
 
-        /* 本地决策（W2）：连续 5 秒没人就灭灯。
+        /* 本地决策（W2）：只要人在就刷新计时，人离开后连续 5 秒无人再灭灯。
          * 只看本地电平和本地时钟——Wi-Fi 断了、主控没了也照做，这就是"断网自洽"。 */
+        if (present) {
+            last_present_tick = now;
+        }
         if (led_on && (!present) && ((uint32_t)(now - last_present_tick) >= hold_ticks)) {
             SetLocalLed(0);
             led_on = 0;

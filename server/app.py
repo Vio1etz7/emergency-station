@@ -36,6 +36,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -82,6 +83,11 @@ def init_db() -> None:
                 UNIQUE(node, ts)                -- 断网补传去重
             );
             CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+            CREATE TABLE IF NOT EXISTS node_seen (
+                name   TEXT PRIMARY KEY,
+                last   REAL NOT NULL,
+                online INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS alarms (
                 id   INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts   REAL NOT NULL,
@@ -97,6 +103,10 @@ def init_db() -> None:
             );
             """
         )
+        try:
+            c.execute("ALTER TABLE node_seen ADD COLUMN online INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
         c.commit()
 
 
@@ -151,10 +161,13 @@ hub = Hub()
 ALARM_RULES = [
     ("temp", lambda s: (s.get("temp") or 0) > 32.0, "柜内温度超阈值"),
     ("humi", lambda s: (s.get("humi") or 0) > 75.0, "柜内湿度超阈值"),
-    ("lux", lambda s: (s.get("lux") is not None) and s["lux"] < 20.0, "环境偏暗（触发照明）"),
     ("box", lambda s: str(s.get("box", "")).lower() in ("alarm", "告警")
                       or str(s.get("box", "")).startswith("告警"), "物资偏离基准点"),
+    ("box_offline", lambda s: str(s.get("box", "")).lower() in ("offline", "失联"),
+                    "物资节点失联（离开监管范围）"),
 ]
+
+_LAST_UP_S: Dict[str, Any] = {}
 
 
 def normalize(sample: Dict[str, Any]) -> Dict[str, Any]:
@@ -183,12 +196,27 @@ def store_sample(sample: Dict[str, Any]) -> bool:
         json.dumps(sample, ensure_ascii=False),
     )
     with _lock:
+        up_s = sample.get("up_s")
+        if up_s is not None:
+            # 双链路（UDP + MQTT）同时到达同一条上报时，up_s 完全相同，直接去重
+            if _LAST_UP_S.get(node) == up_s:
+                return False
+            _LAST_UP_S[node] = up_s
         c = db()
         cur = c.execute(
             "INSERT OR IGNORE INTO samples(ts,node,temp,humi,lux,fan,led,ir,box,nodes,raw)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?)", row)
         fresh = cur.rowcount > 0
         if fresh:
+            nl = sample.get("nl")
+            if isinstance(nl, str) and nl:
+                for item in nl.split(","):
+                    name, _, flag = item.partition(":")
+                    if not name:
+                        continue
+                    c.execute(
+                        "INSERT OR REPLACE INTO node_seen(name,last,online) VALUES(?,?,?)",
+                        (name, ts, 1 if flag.strip() in ("1", "true") else 0))
             for kind, test, text in ALARM_RULES:
                 try:
                     if not test(sample):
@@ -239,7 +267,12 @@ def udp_listener(port: int) -> None:
         if str(sample.get("node")) == "GW" and addr[0] != STATE["gateway"]:
             print(f"[UDP] 网关地址自动更新：{STATE['gateway']} -> {addr[0]}")
             STATE["gateway"] = addr[0]
-        if store_sample(sample):
+        try:
+            stored = store_sample(sample)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[UDP] 入库异常：{exc}")
+            continue
+        if stored:
             hub.broadcast_threadsafe({"type": "sample", "data": sample})
             _RX["n"] += 1
             name = str(sample.get("node"))
@@ -309,8 +342,24 @@ def api_latest() -> Dict[str, Any]:
         recent = db().execute(
             "SELECT node, MAX(ts) AS last FROM samples GROUP BY node").fetchall()
     now = time.time()
-    nodes = [{"node": r["node"], "last": r["last"], "online": now - r["last"] < 15} for r in recent]
-    return {"data": dict(row) if row else None, "nodes": nodes, "server_ts": now}
+    # 四个板子：网关自身 + 三个外围节点（固定集合，没上报过的也要列出来）
+    expected = ["LAMP", "IR", "BOX"]
+    with _lock:
+        seen = {r["name"]: r for r in db().execute(
+            "SELECT name,last,online FROM node_seen").fetchall()}
+        _gw_row = db().execute("select max(ts) from samples where node='GW'").fetchone()
+    nodes = []
+    for name in expected:
+        r = seen.get(name)
+        last = r["last"] if r else None
+        online = bool(r and (now - last) < 15 and r["online"])
+        nodes.append({"node": name, "last": last, "online": online})
+    gw_last = _gw_row[0] if _gw_row else None
+    gw_online = bool(gw_last and (now - gw_last) < 15)
+    rows = [{"node": "GW", "last": gw_last, "online": gw_online}] + nodes
+    online_cnt = sum(1 for r in rows if r["online"])
+    return {"data": dict(row) if row else None, "nodes": rows,
+            "counters": {"online": online_cnt, "total": 4}, "server_ts": now}
 
 
 @app.get("/api/history")
@@ -322,6 +371,28 @@ def api_history(minutes: int = 10, limit: int = 300) -> Dict[str, Any]:
             (since, limit)).fetchall()
     return {"points": [dict(r) for r in reversed(rows)]}
 
+
+# ---------------- 巡检记录（只读旁路） ----------------
+INSPECT_DB = Path(__file__).resolve().parent.parent / "E4_box_node" / "inspection" / "inspections.sqlite3"
+
+
+@app.get("/api/inspect")
+def api_inspect(limit: int = 10):
+    """读取巡检服务写入的 SQLite；服务没跑或没有记录时返回空表，绝不影响主链路。"""
+    limit = max(1, min(int(limit), 50))
+    if not INSPECT_DB.exists():
+        return {"ready": False, "db": str(INSPECT_DB), "records": []}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % INSPECT_DB, uri=True, timeout=1.0)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT id, created_utc, device, inspector, result, note "
+            "FROM inspections ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        con.close()
+    except sqlite3.Error as exc:
+        return {"ready": False, "db": str(INSPECT_DB), "records": [], "error": str(exc)}
+    return {"ready": True, "db": str(INSPECT_DB), "records": [dict(r) for r in rows]}
 
 @app.get("/api/alarms")
 def api_alarms(limit: int = 50) -> Dict[str, Any]:
@@ -339,13 +410,13 @@ async def api_cmd(request: Request) -> JSONResponse:
     cmd = str(body.get("cmd", "")).strip()
     if not cmd or "\n" in cmd or len(cmd) > 64:
         raise HTTPException(status_code=400, detail="命令为空或过长")
-    if not STATE["gateway"]:
-        raise HTTPException(status_code=409, detail="尚未收到网关上报，不知道往哪发命令")
     # 先走 MQTT（云端旁路），broker 没连上再回退 UDP（直连兜底）
     if mqtt_bridge.publish_cmd(cmd):
         ok, detail = True, "已发往 MQTT station/gw/cmd"
-    else:
+    elif STATE["gateway"]:
         ok, detail = send_command(cmd, STATE["gateway"], STATE["gw_port"])
+    else:
+        raise HTTPException(status_code=409, detail="MQTT 未连接且尚未收到网关 UDP 上报，无法下发命令")
     with _lock:
         c = db()
         c.execute("INSERT INTO commands(ts,cmd,ok,detail) VALUES(?,?,?,?)",
@@ -367,6 +438,8 @@ async def api_purge(request: Request) -> JSONResponse:
         c.execute("DELETE FROM samples")
         c.execute("DELETE FROM alarms")
         c.execute("DELETE FROM commands")
+        c.execute("DELETE FROM node_seen")
+        _LAST_UP_S.clear()
         c.commit()
     print(f"[ADMIN] 已清空：samples={n_samples} alarms={n_alarms} commands={n_cmds}")
     return JSONResponse({"ok": True, "samples": n_samples,

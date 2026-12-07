@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>校园应急物资站 · 监控看板</title>
 <style>
+  .note{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   :root{
     --bg:#0f172a; --panel:#1b263b; --line:#2c3a55; --text:#e6edf7; --muted:#8ea0bd;
     --blue:#4f9cf9; --green:#35c98a; --amber:#f2b544; --red:#ef5b5b;
@@ -82,8 +83,8 @@
   <section class="panel">
     <h2>远程控制</h2>
     <div class="row">
-      <button class="btn" data-cmd="LED=1">开灯</button>
-      <button class="btn" data-cmd="LED=0">关灯</button>
+      <button class="btn" data-cmd="LED=1">全开灯</button>
+      <button class="btn" data-cmd="LED=0">全关灯</button>
       <button class="btn warn" data-cmd="FAN=1">开风扇</button>
       <button class="btn warn" data-cmd="FAN=0">关风扇</button>
       <button class="btn danger" data-cmd="BASE">清基准点</button>
@@ -97,6 +98,12 @@
       <tbody id="alarms"><tr><td colspan="2" class="muted">暂无告警</td></tr></tbody>
     </table>
 
+
+    <h2 style="margin-top:18px">巡检记录</h2>
+    <table>
+      <thead><tr><th>时间</th><th>巡检人</th><th>结果</th><th>备注</th></tr></thead>
+      <tbody id="inspects"><tr><td colspan="4" class="muted">暂无巡检记录</td></tr></tbody>
+    </table>
     <h2 style="margin-top:18px">操作日志</h2>
     <div id="log"></div>
   </section>
@@ -104,7 +111,29 @@
 
 <script>
 const $ = id => document.getElementById(id);
+
+async function pollInspect(){
+  try{
+    const r = await fetch('/api/inspect?limit=8');
+    const j = await r.json();
+    const tb = $('inspects');
+    if(!j.ready){ tb.innerHTML = '<tr><td colspan="4" class="muted">巡检服务未启动</td></tr>'; return; }
+    if(!j.records.length){ tb.innerHTML = '<tr><td colspan="4" class="muted">暂无巡检记录</td></tr>'; return; }
+    const esc = v => String(v==null?'':v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    tb.innerHTML = j.records.map(rec=>{
+      const t = new Date(rec.created_utc).toLocaleString('zh-CN',{hour12:false});
+      const tag = rec.result === 'normal' ? '<span class="chip on">正常</span>' : '<span class="chip off">异常</span>';
+      const note = rec.note && rec.note.trim() ? esc(rec.note) : '<span class="muted">—</span>';
+      return `<tr title="${esc(rec.note||'')}"><td>${t}</td><td>${esc(rec.inspector)||'-'}</td><td>${tag}</td>`
+           + `<td class="note">${note}</td></tr>`;
+    }).join('');
+  }catch(e){ /* 旁路，失败静默 */ }
+}
+pollInspect();
+setInterval(pollInspect, 5000);
+
 let hist = [];
+let lastSampleTs = 0;
 
 function fmtTime(ts){
   const d = new Date((ts||0)*1000);
@@ -127,10 +156,15 @@ function renderSample(s){
   if (s.temp !== null && s.temp !== undefined) $('temp').textContent = (+s.temp).toFixed(1);
   if (s.humi !== null && s.humi !== undefined) $('humi').textContent = (+s.humi).toFixed(1);
   if (s.lux  !== null && s.lux  !== undefined) $('lux').textContent  = (+s.lux).toFixed(0);
-  if (s.nodes !== null && s.nodes !== undefined) $('nodes').textContent = s.nodes;
-  hist.push({ts:s.ts, temp:s.temp, humi:s.humi});
-  if (hist.length > 300) hist.shift();
-  draw();
+  if (s.nodes !== null && s.nodes !== undefined && s.node === 'GW') {
+    $('nodes').textContent = Math.min(4, Number(s.nodes) + 1);
+  }
+  if (s.ts && s.ts > lastSampleTs) {
+    lastSampleTs = s.ts;
+    hist.push({ts:s.ts, temp:s.temp, humi:s.humi});
+    if (hist.length > 300) hist.shift();
+    draw();
+  }
 }
 
 function draw(){
@@ -147,55 +181,65 @@ function draw(){
     ctx.fillText('等待数据…', 12, h/2);
     return;
   }
-  const pad = {l:34,r:8,t:10,b:20};
-  const temps = pts.map(p=>p.temp), humis = pts.map(p=>p.humi ?? 0);
+  const pad = {l:36,r:38,t:10,b:20};
+  const temps = pts.map(p=>p.temp);
   const lo = Math.min(...temps, 10) - 2, hi = Math.max(...temps, 40) + 2;
 
   ctx.strokeStyle = '#2c3a55'; ctx.lineWidth = 1;
   for (let i=0;i<4;i++){
     const y = pad.t + (h-pad.t-pad.b)*i/3;
     ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
-    ctx.fillStyle = '#8ea0bd'; ctx.font = '11px sans-serif';
-    ctx.fillText((hi-(hi-lo)*i/3).toFixed(0), 4, y+4);
+    ctx.fillStyle = '#4f9cf9'; ctx.font = '11px sans-serif';
+    ctx.fillText((hi-(hi-lo)*i/3).toFixed(0)+'°', 2, y+4);
+    ctx.fillStyle = '#35c98a';
+    ctx.fillText((100 - 100*i/3).toFixed(0)+'%', w-pad.r+4, y+4);
   }
 
   const X = i => pad.l + (w-pad.l-pad.r) * i/(pts.length-1);
-  const Y = v => pad.t + (h-pad.t-pad.b) * (1-(v-lo)/(hi-lo));
+  const Yt = v => pad.t + (h-pad.t-pad.b) * (1-(v-lo)/(hi-lo));
+  const Yh = v => pad.t + (h-pad.t-pad.b) * (1-Math.max(0, Math.min(100, v))/100);
 
   ctx.strokeStyle = '#4f9cf9'; ctx.lineWidth = 2; ctx.beginPath();
-  pts.forEach((p,i) => i ? ctx.lineTo(X(i),Y(p.temp)) : ctx.moveTo(X(i),Y(p.temp)));
+  pts.forEach((p,i) => i ? ctx.lineTo(X(i),Yt(p.temp)) : ctx.moveTo(X(i),Yt(p.temp)));
   ctx.stroke();
 
   ctx.strokeStyle = '#35c98a'; ctx.lineWidth = 1.6; ctx.setLineDash([4,3]); ctx.beginPath();
-  pts.forEach((p,i) => i ? ctx.lineTo(X(i),Y(p.humi ?? 0)) : ctx.moveTo(X(i),Y(p.humi ?? 0)));
+  pts.forEach((p,i) => i ? ctx.lineTo(X(i),Yh(p.humi ?? 0)) : ctx.moveTo(X(i),Yh(p.humi ?? 0)));
   ctx.stroke(); ctx.setLineDash([]);
 
-  ctx.fillStyle = '#4f9cf9'; ctx.fillText('温度', w-70, pad.t+10);
-  ctx.fillStyle = '#35c98a'; ctx.fillText('湿度', w-70, pad.t+26);
+  ctx.fillStyle = '#4f9cf9'; ctx.fillText('温度(左)', pad.l+6, pad.t+10);
+  ctx.fillStyle = '#35c98a'; ctx.fillText('湿度(右)', pad.l+64, pad.t+10);
 }
 
 function renderAlarms(list){
-  if (!list.length) return;
+  if (!list || !list.length) {
+    $('alarms').innerHTML = '<tr><td colspan="2" class="muted">暂无告警</td></tr>';
+    return;
+  }
   $('alarms').innerHTML = list.map(a =>
     `<tr><td>${fmtTime(a.ts)}</td><td>${a.text}</td></tr>`).join('');
 }
 
-function renderDevs(nodes){
+function renderDevs(nodes, counters){
   if (!nodes || !nodes.length) return;
+  const label = {GW:'GW 网关', LAMP:'LAMP 路灯', IR:'IR 红外', BOX:'BOX 物流'};
   $('devs').innerHTML = nodes.map(n =>
-    `<tr><td>${n.node}</td><td>${fmtTime(n.last)}</td>
+    `<tr><td>${label[n.node] || n.node}</td>
+     <td>${n.last ? fmtTime(n.last) : '<span class="muted">—</span>'}</td>
      <td><span class="chip ${n.online?'on':'off'}">${n.online?'在线':'离线'}</span></td></tr>`).join('');
+  if (counters) $('nodes').textContent = counters.online;
 }
 
 async function bootstrap(){
   try{
     const r = await fetch('/api/latest'); const j = await r.json();
     if (j.data) renderSample(j.data);
-    renderDevs(j.nodes);
+    renderDevs(j.nodes, j.counters);
     const a = await (await fetch('/api/alarms')).json();
     renderAlarms(a.alarms);
     const h = await (await fetch('/api/history?minutes=10')).json();
     hist = h.points.map(p => ({ts:p.ts, temp:p.temp, humi:p.humi}));
+    if (hist.length) lastSampleTs = hist[hist.length - 1].ts || 0;
     draw();
   }catch(e){ log('初始化失败：' + e.message); }
 }
@@ -230,12 +274,14 @@ document.querySelectorAll('[data-cmd]').forEach(btn => {
 });
 
 setInterval(() => $('clock').textContent = new Date().toLocaleString('zh-CN',{hour12:false}), 1000);
-setInterval(async () => {           // 兜底轮询：WebSocket 断了也能看到数据
+setInterval(async () => {           // 兜底轮询：刷新节点在线状态与告警列表
   if (!document.hidden) {
     try{
       const j = await (await fetch('/api/latest')).json();
       if (j.data) renderSample(j.data);
-      renderDevs(j.nodes);
+      renderDevs(j.nodes, j.counters);
+      const a = await (await fetch('/api/alarms')).json();
+      renderAlarms(a.alarms);
     }catch{}
   }
 }, 5000);

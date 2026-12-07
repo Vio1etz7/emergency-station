@@ -1,6 +1,6 @@
 #ifndef BOX_CONFIG_H
 #define BOX_CONFIG_H
-#define BOX_WIFI_SSID "reno12"
+#define BOX_WIFI_SSID "Vio1etz"
 /* WPA2 hotspot passphrase must be 8-63 bytes; match the phone's setting. */
 #define BOX_WIFI_PASSWORD "12345678"
 /* 回退值：启动时先广播 WHO=GW 自动发现网关，找不到才用这里。

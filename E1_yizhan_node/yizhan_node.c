@@ -66,6 +66,7 @@
 #define LUX_LOW         20.0f
 #define MANUAL_HOLD     3000        /* 手动模式保持 3000 tick = 30 秒 */
 #define LIGHT_HOLD      3000        /* 有人走后，灯再亮 30 秒 */
+#define IR_PRESENT_HOLD 3000        /* 30 秒内收到过"有人"才算真的有人（红外每 10 秒一条心跳） */
 #define ALARM_HOLD      1000        /* 包裹告警保持 10 秒，之后自动解除 */
 #define BOX_MOVE_METERS 20.0        /* 物资偏离基准点多少米算异常（与 E4 阈值保持一致） */
 #define BOX_FIX_LOST    3000        /* 3000 tick = 30 秒收不到有效定位算异常 */
@@ -119,6 +120,7 @@ static int   g_net_ok    = 0;
 static int   g_node_fd   = -1;      /* 绑 8888，收节点上报、发命令给节点 */
 static int   g_cmd_fd    = -1;      /* 绑 8889，收电脑命令 */
 static volatile uint32_t g_manual_until = 0;
+static volatile int      g_manual_active = 0;   /* 人工窗口是否处在生效期，用于到期时通知节点 */
 
 /* 从子节点学到的状态 */
 static NodeInfo_t g_nodes[MAX_NODES];
@@ -128,12 +130,21 @@ static int   g_box_alarm  = 0;      /* 物流：偏离基准点 / 定位丢失 *
 static int32_t  g_box_base_lat = 0;             /* 基准点纬度（E6 定点） */
 static int32_t  g_box_base_lon = 0;             /* 基准点经度（E6 定点） */
 static int      g_box_base_set = 0;             /* 基准点是否已记录 */
+static int      g_box_cand_cnt = 0;             /* 稳定基准点的连续帧计数 */
+static int32_t  g_box_cand_lat = 0;             /* 候选基准点纬度 */
+static int32_t  g_box_cand_lon = 0;             /* 候选基准点经度 */
+static uint32_t g_box_base_tick = 0;            /* 基准点确认时刻（用于宽限期） */
+#define BOX_ANCHOR_FRAMES   5                   /* 连续多少帧才算稳定 */
+#define BOX_ANCHOR_TOL_M    5.0                 /* 帧间允许的跨度（米） */
+#define BOX_ANCHOR_GRACE    3000                /* 锚定后 30 秒内不报警（3000 tick = 30 s） */
 static uint32_t g_box_fix_lost_since = 0;       /* 从什么时候开始收不到有效定位 */
 static double   g_box_last_dist = 0.0;          /* 最近一次算出的偏离距离，仅用于打印 */
+static volatile int g_box_offline = 0;   /* 物流节点失联：离开监管范围，只有重新上线才清除 */
 static volatile uint32_t g_box_alarm_until = 0;   /* 告警什么时候自动解除 */
 static int   g_buzz_on    = 0;      /* 当前是否已让物流节点蜂鸣 */
 static int   g_light_req  = 0;      /* 是否已经让路灯开灯 */
 static volatile uint32_t g_light_until = 0;
+static volatile uint32_t g_ir_seen = 0;   /* 红外最后一次"有人"的时刻，用于判断人是否还在 */
 static char  g_last_cmd[64] = "none";   /* 最近发出去的一条命令，只用于打印 */
 
 /* ---------------- 小工具 ---------------- */
@@ -214,6 +225,10 @@ static int SendCmdTo(const char *node_name, const char *cmd)
 
     for (i = 0; i < MAX_NODES; i++) {
         if (g_nodes[i].name[0] != 0 && strcmp(g_nodes[i].name, node_name) == 0) {
+            if (!g_nodes[i].online) {
+                printf("[GW] 节点 %s 已掉线，命令丢弃: %s\r\n", node_name, cmd);
+                return -1;
+            }
             if (g_node_fd < 0) {
                 return -1;
             }
@@ -272,6 +287,7 @@ static void ControlTask(void *arg)
             continue;
         }
 
+
         /* 手动模式：人在管，自动规则让位 30 秒 */
         if (osKernelGetTickCount() < g_manual_until) {
             osMutexAcquire(g_lock, osWaitForever);
@@ -288,12 +304,28 @@ static void ControlTask(void *arg)
             g_motor_on = 0;
         }
 
-        if (m.lux < LUX_LOW) {
-            Light_StatusSet(ON);
-            g_light_on = 1;
-        } else {
-            Light_StatusSet(OFF);
-            g_light_on = 0;
+        /* 有人 且 暗 才补光：判据与网关给路灯的一致，避免无人时常亮。
+         * "有人"用 30 秒时间窗判断——红外只在边沿和每 10 秒心跳上报，
+         * 用时间窗而不是电平，可避免红外板掉线时灯一直亮着。 */
+        {
+            uint32_t nowc = osKernelGetTickCount();
+            /* 只用“最后一次有人”的时间窗，不再 AND 当前电平。
+             * 原写法是 g_ir_present==1 && 时间窗内——手一离开，红外立刻发 P=0，
+             * g_ir_present 变 0，时间窗当场失效，灯跟着秒灭，30 秒保持形同虚设。
+             * 改后：P=0 不清时间窗，灯按“最后一次有人 + 30 秒”熄。 */
+            int ir_recent = (g_ir_seen != 0) &&
+                            ((nowc - g_ir_seen) < IR_PRESENT_HOLD);
+
+            /* 柜内灯是取物照明：人来就亮、人走 30 秒灭，不掺光照判断。
+             * 柜门关着时内部本来就是黑的，用“柜内暗”当条件等于恒真，
+             * 结果变成白天有人经过也开灯——这盏灯不需要那个条件。 */
+            if (ir_recent) {
+                Light_StatusSet(ON);
+                g_light_on = 1;
+            } else {
+                Light_StatusSet(OFF);
+                g_light_on = 0;
+            }
         }
 
         osMutexAcquire(g_lock, osWaitForever);
@@ -325,7 +357,7 @@ static void ReportTask(void *arg)
                g_ir_present ? "有人" : "无人",
                g_lamp_lux,
                online,
-               g_box_alarm ? "告警" : "正常",
+               g_box_offline ? "失联" : (g_box_alarm ? "告警" : "正常"),
                g_box_last_dist,
                g_last_cmd);
         osMutexRelease(g_lock);
@@ -338,24 +370,48 @@ static void ReportTask(void *arg)
 static void ApplyCommand(const char *buf)
 {
     if (strstr(buf, "BASE") != NULL) {
-        /* 换了场地 / 重启过物资板之后，用 BASE 清掉旧基准点 */
+        /* 换了场地 / 重启过物资板之后，用 BASE 清掉旧基准点（不进入手动模式） */
+        int stop_buzz = 0;
+        osMutexAcquire(g_lock, osWaitForever);
         g_box_base_set = 0;
+        g_box_cand_cnt = 0;   /* 清基准点时连候选一起清 */
         g_box_alarm = 0;
         g_box_fix_lost_since = 0;
         g_box_last_dist = 0.0;
+        if (g_buzz_on) {
+            g_buzz_on = 0;
+            stop_buzz = 1;
+        }
+        osMutexRelease(g_lock);
+        if (stop_buzz) {
+            SendCmdTo("BOX", "CMD=BUZZ,ON=0");
+        }
         printf("[CMD] 基准点已清除，等下一个有效定位重新记录\r\n");
+        return;
     } else if (strstr(buf, "LED=1") != NULL) {
         Light_StatusSet(ON);
+        osMutexAcquire(g_lock, osWaitForever);
         g_light_on = 1;
+        osMutexRelease(g_lock);
+        SendCmdTo("LAMP", "CMD=LIGHT,LED=1");   /* 人工命令必须同步给路灯，否则路灯仍按本地光照自治 */
+        g_manual_active = 1;
     } else if (strstr(buf, "LED=0") != NULL) {
         Light_StatusSet(OFF);
+        osMutexAcquire(g_lock, osWaitForever);
         g_light_on = 0;
+        osMutexRelease(g_lock);
+        SendCmdTo("LAMP", "CMD=LIGHT,LED=0");
+        g_manual_active = 1;
     } else if (strstr(buf, "FAN=1") != NULL) {
         Motor_StatusSet(ON);
+        osMutexAcquire(g_lock, osWaitForever);
         g_motor_on = 1;
+        osMutexRelease(g_lock);
     } else if (strstr(buf, "FAN=0") != NULL) {
         Motor_StatusSet(OFF);
+        osMutexAcquire(g_lock, osWaitForever);
         g_motor_on = 0;
+        osMutexRelease(g_lock);
     } else {
         printf("[CMD] 不认识的命令: %s\r\n", buf);
         return;
@@ -373,6 +429,7 @@ static Network       g_mqtt_net;
 static MQTTClient    g_mqtt;
 static int           g_mqtt_ready = 0;
 static uint32_t      g_mqtt_next_try = 0;
+static char          g_mqtt_broker[32] = MQTT_BROKER;
 
 static void MqttCmdArrived(MessageData *md)
 {
@@ -420,8 +477,8 @@ static int MqttEnsureConnected(void)
     }
 
     NetworkInit(&g_mqtt_net);
-    if (NetworkConnect(&g_mqtt_net, MQTT_BROKER, MQTT_PORT) != 0) {
-        printf("[MQTT] 连不上 %s:%d，5 秒后重试\r\n", MQTT_BROKER, MQTT_PORT);
+    if (NetworkConnect(&g_mqtt_net, g_mqtt_broker, MQTT_PORT) != 0) {
+        printf("[MQTT] 连不上 %s:%d，5 秒后重试\r\n", g_mqtt_broker, MQTT_PORT);
         g_mqtt_next_try = now + 500;
         return 0;
     }
@@ -450,7 +507,7 @@ static int MqttEnsureConnected(void)
     g_mqtt_ready   = 1;
     g_mqtt_next_try = 0;
     printf("[MQTT] 已连接 %s:%d，发布 %s，订阅 %s\r\n",
-           MQTT_BROKER, MQTT_PORT, TOPIC_STATE, TOPIC_CMD);
+           g_mqtt_broker, MQTT_PORT, TOPIC_STATE, TOPIC_CMD);
     return 1;
 }
 
@@ -508,6 +565,10 @@ static void ResolveServer(int fd, struct sockaddr_in *dst)
         return;
     }
     dst->sin_addr.s_addr = from.sin_addr.s_addr;
+#if SRV_LINK_MQTT
+    strncpy(g_mqtt_broker, inet_ntoa(from.sin_addr), sizeof(g_mqtt_broker) - 1);
+    g_mqtt_broker[sizeof(g_mqtt_broker) - 1] = 0;
+#endif
     printf("[SRV] 发现服务端 %s:%d\r\n", inet_ntoa(from.sin_addr), SRV_PORT);
 }
 
@@ -515,7 +576,9 @@ static void SrvTask(void *arg)
 {
     (void)arg;
     struct sockaddr_in dst;
-    char js[224];
+    char js[320];
+    char nl[96];        /* 节点清单，形如 LAMP:1,IR:0 */
+    int  nl_len = 0;
     SensorMsg_t m;
     int fd, i, online, n, sent = 0, resolved = 0;
 
@@ -539,11 +602,22 @@ static void SrvTask(void *arg)
             resolved = 1;
         }
         online = 0;
+        nl_len = 0;
+        nl[0]  = 0;
         osMutexAcquire(g_lock, osWaitForever);
         m = g_latest;
         for (i = 0; i < MAX_NODES; i++) {
-            if (g_nodes[i].name[0] != 0 && g_nodes[i].online) {
+            if (g_nodes[i].name[0] == 0) {
+                continue;
+            }
+            if (g_nodes[i].online) {
                 online++;
+            }
+            /* 把“谁在线”一起报上去，服务端才能显示每个节点的状态 */
+            if (nl_len < (int)sizeof(nl) - 16) {
+                nl_len += snprintf(nl + nl_len, sizeof(nl) - nl_len,
+                                   "%s%s:%d", nl_len ? "," : "",
+                                   g_nodes[i].name, g_nodes[i].online);
             }
         }
         osMutexRelease(g_lock);
@@ -552,12 +626,12 @@ static void SrvTask(void *arg)
         n = snprintf(js, sizeof(js),
             "{\"node\":\"GW\",\"up_s\":%u,\"temp_x10\":%d,\"humi_x10\":%d,"
             "\"lux_x10\":%d,\"fan\":%d,\"led\":%d,\"ir\":%d,"
-            "\"box\":\"%s\",\"nodes\":%d}",
+            "\"box\":\"%s\",\"nodes\":%d,\"nl\":\"%s\"}",
             (unsigned)(osKernelGetTickCount() / 100),
             (int)(m.temp * 10.0f), (int)(m.humi * 10.0f),
             (m.lux < 0.0f ? -1 : (int)(m.lux * 10.0f)),
             g_motor_on, g_light_on, g_ir_present,
-            g_box_alarm ? "alarm" : "ok", online);
+            g_box_offline ? "offline" : (g_box_alarm ? "alarm" : "ok"), online, nl);
         if (n > 0) {
 #if SRV_LINK_UDP
             sendto(fd, js, n, 0, (struct sockaddr *)&dst, sizeof(dst));
@@ -572,10 +646,10 @@ static void SrvTask(void *arg)
         }
 
 #if SRV_LINK_MQTT
-        /* 5 秒的间隔里每 0.5 秒收一次命令，让网页控制不用等一整个周期 */
+        /* 5 秒的间隔里每 0.5 秒（500 ms）收一次命令，让网页控制不用等一整个周期 */
         for (i = 0; i < SRV_PERIOD_S * 2; i++) {
             if (g_mqtt_ready) {
-                if (MQTTYield(&g_mqtt, 50) != 0) {
+                if (MQTTYield(&g_mqtt, 500) != 0) {
                     printf("[MQTT] 收到断线，下一轮重连\r\n");
                     MqttTeardown();
                     g_mqtt_next_try = osKernelGetTickCount() + 500;
@@ -789,8 +863,14 @@ static void GwTask(void *arg)
                 g_ir_present = atoi(val);
             }
             if (g_ir_present == 1) {
-                if ((g_lamp_lux < LUX_LOW) || (g_lamp_lux < 0)) {
-                    if (g_light_req == 0) {
+                g_ir_seen = now;   /* 每收到一次"有人"就刷新，站着不动靠 10 秒心跳续期 */
+            }
+            if (g_ir_present == 1) {
+                /* 走廊灯只看走廊亮度——这盏灯服务的是过路的人，
+                 * 该不该亮取决于走廊暗不暗，与柜内光照无关。
+                 * 路灯板掉线（g_lamp_lux 为 -1）时按“暗”处理，保证规则仍能开灯。 */
+                if ((g_lamp_lux < 0) || (g_lamp_lux < LUX_LOW)) {
+                    if ((g_light_req == 0) && (now >= g_manual_until)) {
                         printf("[RULE] 有人且偏暗 -> 开路灯\r\n");
                         if (SendCmdTo("LAMP", "CMD=LIGHT,LED=1") == 0) {
                             g_light_req = 1;
@@ -815,6 +895,7 @@ static void GwTask(void *arg)
 
         /* ---------- 规则 2：物资偏离基准点 / 定位丢失 -> 现场蜂鸣 ---------- */
         if (strcmp(name, "BOX") == 0) {
+            g_box_offline = 0;   /* 重新上线即恢复 */
             int fix = 0;
             int32_t lat = 0;
             int32_t lon = 0;
@@ -834,16 +915,37 @@ static void GwTask(void *arg)
                 g_box_fix_lost_since = 0;       /* 定位恢复了 */
 
                 if (g_box_base_set == 0) {
-                    /* 第一次拿到有效定位，就地记为基准点 */
-                    g_box_base_lat = lat;
-                    g_box_base_lon = lon;
-                    g_box_base_set = 1;
-                    printf("[RULE] 物资基准点已记录 LAT_E6=%d LON_E6=%d\r\n",
-                           (int)lat, (int)lon);
+                    /* 单帧不当基准点：冷启动首帧可能偏几十米，收敛后就会误判"被搬走"。
+                     * 改为连续 5 帧、跨度不超过 5 米才认可。 */
+                    if (g_box_cand_cnt == 0) {
+                        g_box_cand_lat = lat;
+                        g_box_cand_lon = lon;
+                        g_box_cand_cnt = 1;
+                    } else if (GwDistanceMeters(g_box_cand_lat, g_box_cand_lon, lat, lon)
+                               <= BOX_ANCHOR_TOL_M) {
+                        g_box_cand_cnt++;
+                        if (g_box_cand_cnt >= BOX_ANCHOR_FRAMES) {
+                            g_box_base_lat = g_box_cand_lat;
+                            g_box_base_lon = g_box_cand_lon;
+                            g_box_base_set = 1;
+                            g_box_base_tick = now;
+                            g_box_cand_cnt = 0;
+                            printf("[RULE] 物资基准点已稳定记录（%d 帧/≤%.0f 米）LAT_E6=%d LON_E6=%d\r\n",
+                                   BOX_ANCHOR_FRAMES, BOX_ANCHOR_TOL_M,
+                                   (int)g_box_base_lat, (int)g_box_base_lon);
+                        }
+                    } else {
+                        printf("[RULE] 基准候选点重置：与候选相距 %.0f 米，重新计数\r\n",
+                               GwDistanceMeters(g_box_cand_lat, g_box_cand_lon, lat, lon));
+                        g_box_cand_lat = lat;
+                        g_box_cand_lon = lon;
+                        g_box_cand_cnt = 1;
+                    }
                 } else {
                     dist = GwDistanceMeters(g_box_base_lat, g_box_base_lon, lat, lon);
                     g_box_last_dist = dist;
-                    if (dist > BOX_MOVE_METERS) {
+                    if ((dist > BOX_MOVE_METERS) &&
+                        ((uint32_t)(now - g_box_base_tick) > BOX_ANCHOR_GRACE)) {
                         if (g_box_alarm == 0) {
                             /* 只在 正常->告警 这一刻打印，之后每秒只会续期，不刷屏 */
                             printf("[RULE] 物资偏离基准点 %.0f 米（阈值 %.0f）-> 蜂鸣 + 路灯常亮\r\n",
@@ -899,6 +1001,15 @@ static void RuleTask(void *arg)
         osDelay(100);    /* 1 秒走一圈 */
         now = osKernelGetTickCount();
 
+        /* 人工窗口到期：让路灯回到“默认关灯、等规则再触发”。
+         * 不能发 AUTO=1——那会让路灯按“天暗”自己常亮，与 R1 的语义冲突。 */
+        if (g_manual_active && (now >= g_manual_until)) {
+            g_manual_active = 0;
+            if (SendCmdTo("LAMP", "CMD=LIGHT,LED=0") == 0) {
+                printf("[CMD] 手动窗口结束 -> 路灯交回规则控制\r\n");
+            }
+        }
+
         /* 规则 1 的收尾：人走了 30 秒，关灯 */
         if ((g_light_req == 1) && (now >= g_light_until)) {
             printf("[RULE] 无人 30 秒 -> 关路灯\r\n");
@@ -930,6 +1041,13 @@ static void RuleTask(void *arg)
         } else if (!env_alarm && g_buzz_on == 1 && g_box_alarm == 0) {
             SendCmdTo("BOX", "CMD=BUZZ,ON=0");
             g_buzz_on = 0;
+        } else if (g_buzz_on == 1 && (env_alarm || g_box_alarm)) {
+            /* E4 蜂鸣器远程租期为 3 秒，告警持续期间每 2 秒续一次租，避免 3 秒后静音 */
+            static uint32_t last_buzz_renew = 0;
+            if ((uint32_t)(now - last_buzz_renew) >= 200) {
+                SendCmdTo("BOX", "CMD=BUZZ,ON=1");
+                last_buzz_renew = now;
+            }
         }
 
         /* 节点掉线检测：15 秒没消息 */
@@ -939,6 +1057,10 @@ static void RuleTask(void *arg)
                 (now - g_nodes[i].last_tick) > NODE_TIMEOUT) {
                 g_nodes[i].online = 0;
                 printf("[GW] 节点 %s 掉线（15 秒无消息）\r\n", g_nodes[i].name);
+                if (strcmp(g_nodes[i].name, "BOX") == 0) {
+                    g_box_offline = 1;
+                    printf("[RULE] 物资节点失联 -> 视为离开监管范围\r\n");
+                }
             }
         }
         osMutexRelease(g_lock);
