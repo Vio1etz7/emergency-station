@@ -64,13 +64,77 @@ class InspectionApp:
             def page(self, code, body):
                 document = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>校园应急物资站 · 巡检</title>
-<style>body{font:17px/1.6 system-ui,sans-serif;background:#f0f4f7;color:#182b39;margin:0}
-main{max-width:520px;margin:32px auto;padding:24px;background:white;border-radius:16px}
-h1{font-size:25px}label{display:block;margin:18px 0 6px}input,select,textarea,button{
-box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #aabac5;border-radius:8px}
-button{background:#075f69;color:white;border:0;margin-top:20px}small{color:#526471}
-@media(max-width:580px){main{margin:12px;padding:20px}}</style><main>""" + body + "</main></html>"
+<title>校园应急物资站 · 巡检打卡</title>
+<style>
+  :root{
+    --bg:#f4f4f5;--surface:#ffffff;--line:#e4e4e7;--text:#18181b;--muted:#71717a;
+    --accent:#1d4ed8;--accent-soft:#eff6ff;
+    --ink:#18181b;--ink-hover:#27272a;
+    --danger:#dc2626;--danger-soft:#fef2f2;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums;
+  }
+  .banner{
+    background:var(--ink);border-top:3px solid var(--danger);
+    color:#ffffff;padding:22px 20px 42px;
+  }
+  .banner-inner{max-width:480px;margin:0 auto}
+  .banner h1{margin:0;font-size:21px;font-weight:700;letter-spacing:-0.02em}
+  .banner p{margin:6px 0 0;font-size:13.5px;color:#a1a1aa}
+  main{
+    max-width:480px;margin:-22px auto 32px;padding:24px 20px;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;
+    box-shadow:0 4px 16px rgba(24,24,27,0.06);
+  }
+  @media(max-width:520px){main{margin:-18px 12px 24px;padding:20px 16px}}
+  .device-row{
+    display:flex;justify-content:space-between;align-items:center;
+    padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid var(--line);
+    font-size:14px;
+  }
+  .device-row span{color:var(--muted)}
+  .device-row strong{font-size:14px;color:var(--text)}
+  .hint{margin:0 0 18px;font-size:13px;color:var(--muted)}
+  .field{margin-bottom:16px}
+  .field > label{display:block;margin:0 0 6px;font-size:14px;font-weight:600;color:var(--text)}
+  input[type="text"],textarea{
+    width:100%;padding:10px 12px;font:inherit;color:var(--text);
+    background:#ffffff;border:1px solid #d4d4d8;border-radius:8px;
+    transition:border-color 160ms ease-out;
+  }
+  input[type="text"]:focus,textarea:focus{outline:none;border-color:var(--ink)}
+  .choice-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .choice input{position:absolute;opacity:0;pointer-events:none}
+  .choice label{
+    display:block;text-align:center;padding:11px 10px;border-radius:8px;
+    border:1.5px solid #d4d4d8;background:#ffffff;cursor:pointer;
+    font-weight:600;font-size:15px;color:var(--text);
+    transition:border-color 160ms ease-out,background-color 160ms ease-out,color 160ms ease-out;
+  }
+  .choice.ok input:checked + label{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+  .choice.bad input:checked + label{border-color:var(--danger);background:var(--danger-soft);color:var(--danger)}
+  .submit-btn{
+    width:100%;margin-top:8px;padding:12px 16px;border:0;border-radius:8px;
+    background:var(--ink);color:#fff;font:inherit;font-size:15px;font-weight:600;cursor:pointer;
+    transition:background-color 160ms ease-out;
+  }
+  .submit-btn:hover{background:var(--ink-hover)}
+  .done-box{text-align:center;padding:12px 4px}
+  .done-icon{
+    width:48px;height:48px;margin:0 auto 14px;border-radius:50%;
+    background:var(--accent-soft);color:var(--accent);
+    display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;
+  }
+  .done-box h2{margin:0 0 8px;font-size:20px}
+  .done-box p{margin:6px 0;color:var(--muted);font-size:14px}
+  @media(prefers-reduced-motion:reduce){*{transition:none !important}}
+</style>
+<div class="banner"><div class="banner-inner"><h1>校园应急物资站巡检</h1><p>现场核验物资状态并实时同步至监控大屏</p></div></div>
+<main>""" + body + "</main></html>"
                 payload = document.encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -86,23 +150,26 @@ button{background:#075f69;color:white;border:0;margin-top:20px}small{color:#5264
                 url = urlsplit(self.path)
                 query = parse_qs(url.query, keep_blank_values=True)
                 if url.path != "/inspect" or query != {"device": [app.device]}:
-                    self.page(404, "<h1>未找到巡检设备</h1><p>请使用该设备标签中的完整链接。</p>")
+                    self.page(404, "<div class='done-box'><h2>未找到巡检设备</h2><p>请使用该设备 NFC 标签中的完整链接访问。</p></div>")
                     return
                 device = html.escape(app.device, quote=True)
                 token = app.token()
-                self.page(200, f"""<h1>校园应急物资站巡检</h1><p>设备：<strong>{device}</strong></p>
-<small>请现场检查物资、外观和设备状态，确认后提交。仅打开此页不会产生巡检记录。</small>
+                self.page(200, f"""<div class="device-row"><span>设备编号</span><strong>{device}</strong></div>
+<p class="hint">请核对柜内急救包、灭火器及设备外观状态后提交，仅打开此页不会产生记录。</p>
 <form method="post" action="/inspect">
 <input type="hidden" name="device" value="{device}"><input type="hidden" name="token" value="{token}">
-<label for="inspector">巡检人</label><input id="inspector" name="inspector" maxlength="40" required autocomplete="name">
-<label for="result">巡检结果</label><select id="result" name="result" required>
-<option value="">请选择</option><option value="normal">正常</option><option value="abnormal">异常</option></select>
-<label for="note">备注（选填）</label><textarea id="note" name="note" maxlength="500" rows="3"></textarea>
-<button type="submit">确认并保存巡检记录</button></form>""")
+<div class="field"><label for="inspector">巡检人</label><input id="inspector" type="text" name="inspector" maxlength="40" placeholder="请输入姓名" required autocomplete="name"></div>
+<div class="field"><label>巡检结果</label>
+<div class="choice-grid">
+  <div class="choice ok"><input id="res-ok" type="radio" name="result" value="normal" required><label for="res-ok">物资正常</label></div>
+  <div class="choice bad"><input id="res-bad" type="radio" name="result" value="abnormal" required><label for="res-bad">发现异常</label></div>
+</div></div>
+<div class="field"><label for="note">备注说明（选填）</label><textarea id="note" name="note" maxlength="500" rows="3" placeholder="例如：急救包封条完好、电量正常"></textarea></div>
+<button class="submit-btn" type="submit">确认并保存巡检记录</button></form>""")
 
             def do_POST(self):
                 if self.path != "/inspect":
-                    self.page(404, "<h1>路径不存在</h1>"); return
+                    self.page(404, "<div class='done-box'><h2>路径不存在</h2></div>"); return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= 8192 or self.headers.get("Transfer-Encoding"):
@@ -116,13 +183,14 @@ button{background:#075f69;color:white;border:0;margin-top:20px}small{color:#5264
                     fields = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=8)
                     record_id = app.save(fields)
                 except (ValueError, UnicodeError, TimeoutError) as exc:
-                    self.page(400, "<h1>未保存</h1><p>" + html.escape(str(exc)) + "</p>")
+                    self.page(400, "<div class='done-box'><h2>提交未保存</h2><p>" + html.escape(str(exc)) + "</p></div>")
                     return
                 except sqlite3.Error:
-                    self.page(500, "<h1>保存失败</h1><p>请联系管理员检查数据库。</p>")
+                    self.page(500, "<div class='done-box'><h2>保存失败</h2><p>请联系管理员检查数据库。</p></div>")
                     return
-                self.page(200, f"<h1>巡检已记录</h1><p>记录编号：{record_id}</p>"
-                          "<p>重复提交此页面不会增加相同记录。可以关闭页面。</p>")
+                self.page(200, f"<div class='done-box'><div class='done-icon'>✓</div><h2>巡检记录已保存</h2>"
+                          f"<p>记录编号：<strong>#{record_id}</strong></p>"
+                          "<p>记录已同步至监控大屏，重复提交不会产生重复条目。</p></div>")
         return Handler
 
 def main():
