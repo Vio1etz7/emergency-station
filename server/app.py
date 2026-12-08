@@ -158,9 +158,11 @@ hub = Hub()
 # ----------------------------------------------------------------------------
 # 上报解析
 # ----------------------------------------------------------------------------
+THRESHOLDS = {"temp": 32.0, "humi": 75.0, "lux": 20.0}
+
 ALARM_RULES = [
-    ("temp", lambda s: (s.get("temp") or 0) > 32.0, "柜内温度超阈值"),
-    ("humi", lambda s: (s.get("humi") or 0) > 75.0, "柜内湿度超阈值"),
+    ("temp", lambda s: (s.get("temp") or 0) > THRESHOLDS["temp"], "柜内温度超阈值"),
+    ("humi", lambda s: (s.get("humi") or 0) > THRESHOLDS["humi"], "柜内湿度超阈值"),
     ("box", lambda s: str(s.get("box", "")).lower() in ("alarm", "告警")
                       or str(s.get("box", "")).startswith("告警"), "物资偏离基准点"),
     ("box_offline", lambda s: str(s.get("box", "")).lower() in ("offline", "失联"),
@@ -359,7 +361,8 @@ def api_latest() -> Dict[str, Any]:
     rows = [{"node": "GW", "last": gw_last, "online": gw_online}] + nodes
     online_cnt = sum(1 for r in rows if r["online"])
     return {"data": dict(row) if row else None, "nodes": rows,
-            "counters": {"online": online_cnt, "total": 4}, "server_ts": now}
+            "counters": {"online": online_cnt, "total": 4},
+            "thresholds": dict(THRESHOLDS), "server_ts": now}
 
 
 @app.get("/api/history")
@@ -410,6 +413,18 @@ async def api_cmd(request: Request) -> JSONResponse:
     cmd = str(body.get("cmd", "")).strip()
     if not cmd or "\n" in cmd or len(cmd) > 64:
         raise HTTPException(status_code=400, detail="命令为空或过长")
+    new_th = None
+    if cmd.startswith("TH="):
+        parts = cmd[3:].split(",")
+        if len(parts) != 3:
+            raise HTTPException(status_code=400, detail="阈值格式应为 TH=温度,湿度,光照")
+        try:
+            nt, nh, nl = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="阈值必须为整数")
+        if not (0 <= nt <= 80 and 10 <= nh <= 100 and 0 <= nl <= 1000):
+            raise HTTPException(status_code=400, detail="阈值超出合法范围（温度0~80，湿度10~100，光照0~1000）")
+        new_th = (float(nt), float(nh), float(nl))
     # 先走 MQTT（云端旁路），broker 没连上再回退 UDP（直连兜底）
     if mqtt_bridge.publish_cmd(cmd):
         ok, detail = True, "已发往 MQTT station/gw/cmd"
@@ -417,6 +432,8 @@ async def api_cmd(request: Request) -> JSONResponse:
         ok, detail = send_command(cmd, STATE["gateway"], STATE["gw_port"])
     else:
         raise HTTPException(status_code=409, detail="MQTT 未连接且尚未收到网关 UDP 上报，无法下发命令")
+    if ok and new_th is not None:
+        THRESHOLDS["temp"], THRESHOLDS["humi"], THRESHOLDS["lux"] = new_th
     with _lock:
         c = db()
         c.execute("INSERT INTO commands(ts,cmd,ok,detail) VALUES(?,?,?,?)",

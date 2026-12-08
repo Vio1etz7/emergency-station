@@ -116,6 +116,9 @@ static SensorMsg_t g_latest  = {0};
 static int   g_motor_on  = 0;       /* IA1 自己的风扇 */
 static int   g_light_on  = 0;       /* IA1 自己的补光灯 */
 static int   g_net_ok    = 0;
+static float g_temp_high = TEMP_HIGH;   /* 运行期可调温度阈值（默认 32°C） */
+static float g_humi_high = HUMI_HIGH;   /* 运行期可调湿度阈值（默认 75%） */
+static float g_lux_low   = LUX_LOW;     /* 运行期可调光照阈值（默认 20 lux） */
 
 static int   g_node_fd   = -1;      /* 绑 8888，收节点上报、发命令给节点 */
 static int   g_cmd_fd    = -1;      /* 绑 8889，收电脑命令 */
@@ -296,12 +299,19 @@ static void ControlTask(void *arg)
             continue;
         }
 
-        if (m.temp > TEMP_HIGH || m.humi > HUMI_HIGH) {
-            Motor_StatusSet(ON);
-            g_motor_on = 1;
-        } else {
-            Motor_StatusSet(OFF);
-            g_motor_on = 0;
+        {
+            float th_t, th_h;
+            osMutexAcquire(g_lock, osWaitForever);
+            th_t = g_temp_high;
+            th_h = g_humi_high;
+            osMutexRelease(g_lock);
+            if (m.temp > th_t || m.humi > th_h) {
+                Motor_StatusSet(ON);
+                g_motor_on = 1;
+            } else {
+                Motor_StatusSet(OFF);
+                g_motor_on = 0;
+            }
         }
 
         /* 有人 且 暗 才补光：判据与网关给路灯的一致，避免无人时常亮。
@@ -369,7 +379,31 @@ static void ReportTask(void *arg)
 /* ---------------- 命令处理（UDP 与 MQTT 共用同一套逻辑） ---------------- */
 static void ApplyCommand(const char *buf)
 {
-    if (strstr(buf, "BASE") != NULL) {
+    if (strstr(buf, "TH=") != NULL) {
+        /* 运行期动态调参：TH=温度,湿度,光照（如 TH=24,75,20），免重烧固件且立即生效 */
+        const char *p = strstr(buf, "TH=") + 3;
+        const char *c1 = strchr(p, ',');
+        const char *c2 = (c1 != NULL) ? strchr(c1 + 1, ',') : NULL;
+        if (c1 != NULL && c2 != NULL) {
+            int nt = atoi(p);
+            int nh = atoi(c1 + 1);
+            int nl = atoi(c2 + 1);
+            if (nt >= 0 && nt <= 80 && nh >= 10 && nh <= 100 && nl >= 0 && nl <= 1000) {
+                osMutexAcquire(g_lock, osWaitForever);
+                g_temp_high = (float)nt;
+                g_humi_high = (float)nh;
+                g_lux_low   = (float)nl;
+                osMutexRelease(g_lock);
+                printf("[CMD] 阈值已更新: T>%.0fC H>%.0f%% L<%.0flux\r\n",
+                       g_temp_high, g_humi_high, g_lux_low);
+            } else {
+                printf("[CMD] 阈值超范围: T=%d H=%d L=%d\r\n", nt, nh, nl);
+            }
+        } else {
+            printf("[CMD] 阈值格式无效: %s（期望 TH=温度,湿度,光照）\r\n", buf);
+        }
+        return;
+    } else if (strstr(buf, "BASE") != NULL) {
         /* 换了场地 / 重启过物资板之后，用 BASE 清掉旧基准点（不进入手动模式） */
         int stop_buzz = 0;
         osMutexAcquire(g_lock, osWaitForever);
@@ -869,7 +903,7 @@ static void GwTask(void *arg)
                 /* 走廊灯只看走廊亮度——这盏灯服务的是过路的人，
                  * 该不该亮取决于走廊暗不暗，与柜内光照无关。
                  * 路灯板掉线（g_lamp_lux 为 -1）时按“暗”处理，保证规则仍能开灯。 */
-                if ((g_lamp_lux < 0) || (g_lamp_lux < LUX_LOW)) {
+                if ((g_lamp_lux < 0) || (g_lamp_lux < g_lux_low)) {
                     if ((g_light_req == 0) && (now >= g_manual_until)) {
                         printf("[RULE] 有人且偏暗 -> 开路灯\r\n");
                         if (SendCmdTo("LAMP", "CMD=LIGHT,LED=1") == 0) {
@@ -1028,11 +1062,16 @@ static void RuleTask(void *arg)
         }
 
         /* 规则 3：柜内温湿度超限 -> 远程让物流节点蜂鸣提醒（本地风扇在 ControlTask） */
-        osMutexAcquire(g_lock, osWaitForever);
-        m = g_latest;
-        osMutexRelease(g_lock);
+        {
+            float th_t, th_h;
+            osMutexAcquire(g_lock, osWaitForever);
+            m = g_latest;
+            th_t = g_temp_high;
+            th_h = g_humi_high;
+            osMutexRelease(g_lock);
 
-        env_alarm = (m.temp > TEMP_HIGH || m.humi > HUMI_HIGH) ? 1 : 0;
+            env_alarm = (m.temp > th_t || m.humi > th_h) ? 1 : 0;
+        }
         if (env_alarm && g_buzz_on == 0 && g_box_alarm == 0) {
             printf("[RULE] 柜内 T=%.1f H=%.1f 超限 -> 远程蜂鸣\r\n", m.temp, m.humi);
             if (SendCmdTo("BOX", "CMD=BUZZ,ON=1") == 0) {

@@ -42,7 +42,9 @@
   .btn:hover{border-color:var(--blue);color:#cfe4ff}
   .btn.warn:hover{border-color:var(--amber);color:#ffe3ae}
   .btn.danger:hover{border-color:var(--red);color:#ffc9c9}
-  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .th-input{width:64px;background:#16213a;border:1px solid var(--line);color:var(--text);
+            padding:6px 8px;border-radius:8px;font-size:13px}
   #log{max-height:150px;overflow:auto;font-size:12px;color:var(--muted);
        font-family:Consolas,monospace;line-height:1.7}
 </style>
@@ -91,6 +93,14 @@
     </div>
     <p class="muted" style="margin:10px 0 0">
       命令经网关转发，不直达节点；手动窗口 30 秒内自动规则让位。</p>
+
+    <h2 style="margin-top:16px">动态阈值设置（免重烧）</h2>
+    <div class="row">
+      <label class="muted">温度&gt;<input id="th-t" class="th-input" type="number" min="0" max="80" value="32">°C</label>
+      <label class="muted">湿度&gt;<input id="th-h" class="th-input" type="number" min="10" max="100" value="75">%</label>
+      <label class="muted">光照&lt;<input id="th-l" class="th-input" type="number" min="0" max="1000" value="20">lux</label>
+      <button class="btn" id="btn-th">更新阈值</button>
+    </div>
 
     <h2 style="margin-top:18px">告警</h2>
     <table>
@@ -235,6 +245,11 @@ async function bootstrap(){
     const r = await fetch('/api/latest'); const j = await r.json();
     if (j.data) renderSample(j.data);
     renderDevs(j.nodes, j.counters);
+    if (j.thresholds) {
+      $('th-t').value = Math.round(j.thresholds.temp);
+      $('th-h').value = Math.round(j.thresholds.humi);
+      $('th-l').value = Math.round(j.thresholds.lux);
+    }
     const a = await (await fetch('/api/alarms')).json();
     renderAlarms(a.alarms);
     const h = await (await fetch('/api/history?minutes=10')).json();
@@ -256,22 +271,34 @@ function connect(){
   };
 }
 
+let cachedToken = 'changeme';
+
+async function sendCmd(cmd){
+  const token = prompt('请输入访问令牌（X-Token）', cachedToken);
+  if (!token) return;
+  cachedToken = token;
+  try{
+    const r = await fetch('/api/cmd', {
+      method:'POST',
+      headers:{'Content-Type':'application/json','X-Token':token},
+      body: JSON.stringify({cmd})
+    });
+    const j = await r.json();
+    log(j.ok ? `命令 ${cmd} 已发送：${j.detail}` : `命令 ${cmd} 失败：${j.detail}`);
+  }catch(e){ log('命令失败：' + e.message); }
+}
+
 document.querySelectorAll('[data-cmd]').forEach(btn => {
-  btn.onclick = async () => {
-    const cmd = btn.dataset.cmd;
-    const token = prompt('请输入访问令牌（X-Token）', 'changeme');
-    if (!token) return;
-    try{
-      const r = await fetch('/api/cmd', {
-        method:'POST',
-        headers:{'Content-Type':'application/json','X-Token':token},
-        body: JSON.stringify({cmd})
-      });
-      const j = await r.json();
-      log(j.ok ? `命令 ${cmd} 已发送：${j.detail}` : `命令 ${cmd} 失败：${j.detail}`);
-    }catch(e){ log('命令失败：' + e.message); }
-  };
+  btn.onclick = () => sendCmd(btn.dataset.cmd);
 });
+
+$('btn-th').onclick = () => {
+  const t = parseInt($('th-t').value, 10);
+  const h = parseInt($('th-h').value, 10);
+  const l = parseInt($('th-l').value, 10);
+  if ([t, h, l].some(Number.isNaN)) { log('请输入有效整数阈值'); return; }
+  sendCmd(`TH=${t},${h},${l}`);
+};
 
 setInterval(() => $('clock').textContent = new Date().toLocaleString('zh-CN',{hour12:false}), 1000);
 setInterval(async () => {           // 兜底轮询：刷新节点在线状态与告警列表
