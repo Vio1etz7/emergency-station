@@ -64,7 +64,7 @@ class InspectionApp:
             def page(self, code, body):
                 document = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>校园应急物资站 · 巡检打卡</title>
+<title>Readybox 校园应急微站 · 巡检打卡</title>
 <style>
   :root{
     --bg:#f4f4f5;--surface:#ffffff;--line:#e4e4e7;--text:#18181b;--muted:#71717a;
@@ -133,7 +133,7 @@ class InspectionApp:
   .done-box p{margin:6px 0;color:var(--muted);font-size:14px}
   @media(prefers-reduced-motion:reduce){*{transition:none !important}}
 </style>
-<div class="banner"><div class="banner-inner"><h1>校园应急物资站巡检</h1><p>现场核验物资状态并实时同步至监控大屏</p></div></div>
+<div class="banner"><div class="banner-inner"><h1>Readybox 校园应急微站巡检</h1><p>现场核验物资状态并实时同步至监控大屏</p></div></div>
 <main>""" + body + "</main></html>"
                 payload = document.encode("utf-8")
                 self.send_response(code)
